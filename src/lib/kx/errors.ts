@@ -29,6 +29,15 @@ export interface DescribedError {
   code: string;
 }
 
+export interface DescribeOptions {
+  /**
+   * The seconds until this app asks again by itself (the swap form's offer
+   * retry). The messages that say "try again in N s" then give these seconds
+   * instead of Retry-After, so they match the real wait.
+   */
+  retryInSeconds?: number;
+}
+
 const ADDRESS_FIELDS: readonly AddressField[] = ['to_address', 'to_memo', 'refund_address', 'refund_memo'];
 
 const FIELD_LABEL: Record<AddressField, string> = {
@@ -83,6 +92,10 @@ function joinOr(items: string[]): string {
   return items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} or ${items[items.length - 1]}`;
 }
 
+function joinAnd(items: string[]): string {
+  return items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+}
+
 /** "Tried: SideShift (busy), ChangeNOW (refused the order)." from details.sources_tried. */
 export function describeSourcesTried(details: Record<string, unknown>, nameOf: (slug: string) => string): string | null {
   const tried = details.sources_tried;
@@ -95,7 +108,7 @@ export function describeSourcesTried(details: Record<string, unknown>, nameOf: (
   return `Tried: ${parts.join(', ')}.`;
 }
 
-export function describeKxError(err: unknown, nameOf: (slug: string) => string = (s) => s): DescribedError {
+export function describeKxError(err: unknown, nameOf: (slug: string) => string = (s) => s, opts: DescribeOptions = {}): DescribedError {
   if (!(err instanceof KxError)) {
     return { message: 'Something went wrong. Please try again.', fields: [], next: 'none', requestId: null, code: 'unexpected' };
   }
@@ -254,7 +267,7 @@ export function describeKxError(err: unknown, nameOf: (slug: string) => string =
       return { ...base, message: 'This request conflicts with an earlier one. Check the offer and confirm again.', next: 'requote' };
 
     case 'rate_limited': {
-      const seconds = err.retryAfterSeconds ?? 0;
+      const seconds = opts.retryInSeconds ?? err.retryAfterSeconds ?? 0;
       return {
         ...base,
         message: d.reason === 'fanout' ? `Too many live offers this minute. Try again in ${seconds} s.` : `Too many requests right now. Try again in ${seconds} s.`,
@@ -298,8 +311,25 @@ export function describeKxError(err: unknown, nameOf: (slug: string) => string =
     }
     case 'source_unavailable':
       return { ...base, message: withTried('No source can take the order right now. Here is a new offer.'), next: 'requote' };
-    case 'sources_unavailable':
-      return { ...base, message: `The sources could not be reached. Trying again in ${err.retryAfterSeconds ?? 10} s.`, next: 'wait' };
+    case 'sources_unavailable': {
+      // Only POST /quote answers this, and the swap form asks again by itself.
+      const seconds = opts.retryInSeconds ?? err.retryAfterSeconds ?? 10;
+      // reason upstream_budget: the sources were not asked, because a limit
+      // on live quotes from them is reached for the moment: this API key's
+      // share, the share all API accounts draw from, or the source's overall
+      // quota. `details` does not say which (only the API's message hints
+      // whether it is this key's share), so the text does not say whose limit
+      // it is. `sources` lists the sources.
+      if (d.reason === 'upstream_budget') {
+        const names = Array.isArray(d.sources) ? d.sources.map((s) => nameOf(str(s))).filter(Boolean) : [];
+        return {
+          ...base,
+          message: `The offer limit for ${names.length ? joinAnd(names) : 'the sources'} is reached for the moment. Trying again in ${seconds} s.`,
+          next: 'wait',
+        };
+      }
+      return { ...base, message: `The sources could not be reached. Trying again in ${seconds} s.`, next: 'wait' };
+    }
     case 'service_unavailable':
       return { ...base, message: 'The Kotova X API is unavailable right now. Please try again shortly.', next: 'wait' };
     case 'order_not_found':
@@ -319,7 +349,12 @@ export function describeKxError(err: unknown, nameOf: (slug: string) => string =
         return { ...base, message: `The server answered with an error (HTTP ${err.status}${known}).`, next: 'retry_same_key' };
       }
       if (err.status === 429) {
-        return { ...base, message: `Too many requests right now. Try again in ${err.retryAfterSeconds ?? 10} s.`, retryAfterSeconds: err.retryAfterSeconds ?? 10, next: 'wait' };
+        return {
+          ...base,
+          message: `Too many requests right now. Try again in ${opts.retryInSeconds ?? err.retryAfterSeconds ?? 10} s.`,
+          retryAfterSeconds: err.retryAfterSeconds ?? 10,
+          next: 'wait',
+        };
       }
       return { ...base, message: err.message || 'Something went wrong. Please try again.', next: 'none' };
   }
@@ -354,4 +389,30 @@ export function settlesOrderRequest(d: DescribedError): boolean {
   if (d.next === 'open_order') return true;
   if (d.next === 'retry_same_key' || d.next === 'contact_support') return false;
   return SETTLING_CODES.has(d.code);
+}
+
+/**
+ * Errors that say nothing about the request itself: this time the API, its
+ * sources or the way to them could not answer (no connection, a timeout, an
+ * unreadable answer, a rate limit, an outage). When renewing an offer fails
+ * this way, the swap form keeps an offer that is still valid for the same
+ * inputs (POST /orders checks it again anyway).
+ */
+const TRANSIENT_CODES: ReadonlySet<string> = new Set([
+  'network_error',
+  'client_timeout',
+  'proxy_timeout',
+  'proxy_unreachable',
+  'upstream_invalid_response',
+  'unreadable_response',
+  'rate_limited',
+  'sources_unavailable',
+  'service_unavailable',
+]);
+
+export function isTransientError(err: unknown): boolean {
+  if (!(err instanceof KxError)) return false;
+  if (TRANSIENT_CODES.has(err.code)) return true;
+  // A host's error page without an API error code (http_502, http_429, ...).
+  return err.code.startsWith('http_') && (err.status >= 500 || err.status === 429);
 }

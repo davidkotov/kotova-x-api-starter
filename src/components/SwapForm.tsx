@@ -42,7 +42,7 @@ import { SourceNotices } from './SourceNotice';
 import { useCatalog } from '@/lib/kx/use-catalog';
 import { defaultAmount, legKey, maxFractionDigits, servingSources, type Leg } from '@/lib/kx/catalog';
 import { kx, KxError, newIdempotencyKey, UI_LANG } from '@/lib/kx/client';
-import { describeKxError, settlesOrderRequest, type DescribedError, type ErrorField } from '@/lib/kx/errors';
+import { describeKxError, isTransientError, settlesOrderRequest, type DescribedError, type ErrorField } from '@/lib/kx/errors';
 import { canonicalAmount, cleanAmountInput, fractionDigits, invertRate, sameAmount, toRequestAmount, trimAmount } from '@/lib/kx/decimal';
 import { invoiceExpiryWarning, invoiceProblem, invoiceText, isLightningPayout, readInvoice, type InvoiceInfo } from '@/lib/kx/lightning';
 import { rememberOrder } from '@/lib/kx/recent-orders';
@@ -50,7 +50,7 @@ import { fallbacksNeedingRefund } from '@/lib/kx/refund';
 import { formatDuration, formatTime, shortAddress } from '@/lib/format';
 import { readListPref, readPref, writePref } from '@/lib/prefs';
 import { SUPPORT_CONTACT } from '@/lib/support';
-import type { AddressField, Order, OrderRequest, Quote, RateType } from '@/lib/kx/types';
+import type { AddressField, Order, OrderRequest, Quote, QuoteRequest, RateType } from '@/lib/kx/types';
 
 type Step = 'edit' | 'checking' | 'review' | 'submitting';
 type FieldMessages = Partial<Record<ErrorField, string>>;
@@ -145,6 +145,50 @@ function forgetPending(key: string): void {
 const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
 
 const QUOTE_DEBOUNCE_MS = 400;
+
+/** The offer on screen, with the request it answers. */
+interface Offer {
+  quote: Quote;
+  /** The POST /quote body it answers, as JSON: quoteKey when it was asked for. */
+  key: string;
+  /** The quoteNonce it was asked for with: a re-quote asked for since never keeps it. */
+  nonce: number;
+  /** expires_at on this browser's clock (corrected by the API's Date header). */
+  expiresAt: number;
+  /** Asking again for the same inputs failed for a passing reason: the offer stays, with a note. */
+  refreshFailed: boolean;
+}
+
+/**
+ * Asking again for an offer after a rate limit, or when the sources could not
+ * be reached: never before Retry-After (cut to 120 s), and with a growing
+ * pause while it keeps failing for the same inputs: 10, 20, 40, then 60 s.
+ */
+const QUOTE_RETRY_BASE_S = 10;
+const QUOTE_RETRY_MAX_S = 60;
+const QUOTE_RETRY_AFTER_MAX_S = 120;
+
+/** Seconds before asking again, after `failures` failed requests in a row. */
+function quoteRetryDelay(retryAfterSeconds: number | null, failures: number): number {
+  const backoff = Math.min(QUOTE_RETRY_MAX_S, QUOTE_RETRY_BASE_S * 2 ** (Math.max(1, failures) - 1));
+  return Math.max(Math.min(retryAfterSeconds ?? 0, QUOTE_RETRY_AFTER_MAX_S), backoff);
+}
+
+/** Runs `fn` now when the page is visible, else once it is again. Returns a function that cancels the wait. */
+function whenVisible(fn: () => void): () => void {
+  if (document.visibilityState === 'visible') {
+    fn();
+    return () => {};
+  }
+  const onChange = () => {
+    if (document.visibilityState !== 'visible') return;
+    document.removeEventListener('visibilitychange', onChange);
+    fn();
+  };
+  document.addEventListener('visibilitychange', onChange);
+  return () => document.removeEventListener('visibilitychange', onChange);
+}
+
 const DEFAULT_PAIRS: [string, string][] = [
   ['BTC|btc', 'ETH|eth'],
   ['BTC|btc', 'USDT|trx'],
@@ -225,7 +269,6 @@ export default function SwapForm() {
     });
   };
   const excludedList = useMemo(() => Array.from(excluded).sort(), [excluded]);
-  const excludedKey = excludedList.join(',');
 
   // ------------------------------------------------------------------ pair and amount
   const [fromKey, setFromKey] = useState<string | null>(null);
@@ -293,79 +336,159 @@ export default function SwapForm() {
   const quoteRateType: RateType = lightningPayout ? 'fixed' : rateType;
 
   // ------------------------------------------------------------------ the quote
-  const [quote, setQuote] = useState<Quote | null>(null);
-  /** expires_at on this browser's clock (corrected by the API's Date header). */
-  const [quoteExpiresAt, setQuoteExpiresAt] = useState<number | null>(null);
-  const [quoteError, setQuoteError] = useState<DescribedError | null>(null);
-  const [quoteErrorRaw, setQuoteErrorRaw] = useState<KxError | null>(null);
+  // The POST /quote body for the inputs on screen, or null while there is
+  // nothing to ask for. Its JSON, quoteKey, names those inputs (pair, amount
+  // and its side, rate type, switched-off sources, freeze protection): an
+  // offer is for the inputs on screen only when it was quoted for the same key.
+  const typedLeg = amountSide === 'from' ? from : to;
+  const requestAmount = typedLeg ? toRequestAmount(amount, maxFractionDigits(typedLeg)) : null;
+  const quoteRequest: QuoteRequest | null =
+    // Lightning: only once the amount is the one received (see the Lightning section below).
+    from && to && requestAmount && !noServingSource && (!lightningPayout || amountSide === 'to')
+      ? {
+          from: { currency: from.currency, network: from.network },
+          to: { currency: to.currency, network: to.network },
+          amount: requestAmount,
+          amount_type: amountSide,
+          rate_type: quoteRateType,
+          ...(excludedList.length ? { exclude_sources: excludedList } : {}),
+          ...(freezeProtection ? { freeze_protection: true } : {}),
+          lang: UI_LANG,
+        }
+      : null;
+  const quoteKey = quoteRequest ? JSON.stringify(quoteRequest) : null;
+
+  const [offer, setOffer] = useState<Offer | null>(null);
+  // The quote effect sets the offer (showOffer) and reads it back when a
+  // request fails: through this ref, so it always reads the latest one.
+  const offerRef = useRef<Offer | null>(null);
+  const quote = offer?.quote ?? null;
+  const quoteExpiresAt = offer?.expiresAt ?? null;
+  /** The last failed request: its error, and when the form asks again by itself (retry null: it does not). */
+  const [quoteFailure, setQuoteFailure] = useState<{ err: unknown; retry: { at: number; seconds: number } | null } | null>(null);
   const [quoting, setQuoting] = useState(false);
   const [quoteNonce, setQuoteNonce] = useState(0);
+  /** The one pending "ask again" timer of the quote effect. */
+  const retryTimerRef = useRef<number | null>(null);
+  /** Failed requests in a row for the same inputs (quoteKey): the pause before asking again grows with it. */
+  const failuresRef = useRef({ key: '', count: 0 });
   const [step, setStep] = useState<Step>('edit');
   const stepRef = useRef<Step>('edit');
   stepRef.current = step;
 
+  // Asks for an offer when the inputs change (debounced), and again when
+  // quoteNonce is bumped: the offer expired, the API asked for a new one, or
+  // the form asks again after an error. When a request fails:
+  //
+  // - Keep: after a passing error (isTransientError in errors.ts), an offer
+  //   that is still valid and was quoted for exactly the inputs on screen stays
+  //   usable, with a note. Only a request for the same key and the same nonce
+  //   keeps it: a re-quote asked for with quoteNonce replaces the offer, so an
+  //   expired offer, or one the API asked to replace, never stays.
+  // - Otherwise the offer goes and the error is shown. After a rate limit, or
+  //   when the sources could not be reached, the form asks again by itself:
+  //   one timer (retryTimerRef), never before Retry-After, with a growing pause
+  //   (quoteRetryDelay). Any change of the inputs, a new request and unmounting
+  //   cancel it. A success cancels it too, and no timer is set while an offer
+  //   stays usable (the expiry re-quote below renews it), so a retry never
+  //   takes the Create button away from a valid offer.
+  // - A hidden tab asks for nothing: a request due while the tab is hidden (a
+  //   retry, a page opened in the background) waits until it is visible.
+  //   `quoting` stays true while it waits, so the expiry re-quote below does
+  //   not ask a second time when the tab is shown again.
   useEffect(() => {
-    if (!prefsLoaded || !from || !to) return;
+    if (!prefsLoaded) return;
     // No new offer while an order is being created or its outcome is unknown.
     if (stepRef.current === 'submitting' || stepRef.current === 'checking' || pendingRef.current) return;
-    const typedLeg = amountSide === 'from' ? from : to;
-    const requestAmount = toRequestAmount(amount, maxFractionDigits(typedLeg));
-    // Lightning: only once the amount is the one received (see the Lightning section below).
-    if (!requestAmount || noServingSource || (lightningPayout && amountSide !== 'to')) {
-      setQuote(null);
-      setQuoteError(null);
-      setQuoteErrorRaw(null);
+    const showOffer = (next: Offer | null) => {
+      offerRef.current = next;
+      setOffer(next);
+    };
+    if (!quoteKey) {
+      showOffer(null);
+      setQuoteFailure(null);
       setQuoting(false);
       return;
     }
+    const key = quoteKey;
+    const nonce = quoteNonce;
+    // The request is sent exactly as its key reads.
+    const body = JSON.parse(key) as QuoteRequest;
+    if (failuresRef.current.key !== key) failuresRef.current = { key, count: 0 };
     const ctrl = new AbortController();
-    setQuoting(true);
-    const timer = window.setTimeout(async () => {
+    const cancelRetry = () => {
+      if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    };
+
+    const send = async () => {
       try {
-        const res = await kx.quote(
-          {
-            from: { currency: from.currency, network: from.network },
-            to: { currency: to.currency, network: to.network },
-            amount: requestAmount,
-            amount_type: amountSide,
-            rate_type: quoteRateType,
-            ...(excludedList.length ? { exclude_sources: excludedList } : {}),
-            ...(freezeProtection ? { freeze_protection: true } : {}),
-            lang: UI_LANG,
-          },
-          ctrl.signal,
-        );
+        const res = await kx.quote(body, ctrl.signal);
         if (ctrl.signal.aborted) return;
         const apiNow = Date.parse(res.headers.get('x-kx-api-date') ?? '');
         const skew = Number.isFinite(apiNow) ? apiNow - Date.now() : 0;
-        // The Date header has a 1 s resolution: ignore differences below 2 s.
-        setQuoteExpiresAt(Date.parse(res.data.expires_at) - (Math.abs(skew) > 2000 ? skew : 0));
-        setQuote(res.data);
-        setQuoteError(null);
-        setQuoteErrorRaw(null);
+        cancelRetry();
+        failuresRef.current = { key, count: 0 };
+        showOffer({
+          quote: res.data,
+          key,
+          nonce,
+          // The Date header has a 1 s resolution: ignore differences below 2 s.
+          expiresAt: Date.parse(res.data.expires_at) - (Math.abs(skew) > 2000 ? skew : 0),
+          refreshFailed: false,
+        });
+        setQuoteFailure(null);
       } catch (err) {
         if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
-        setQuote(null);
-        setQuoteError(describeKxError(err, nameOf));
-        setQuoteErrorRaw(err instanceof KxError ? err : null);
-        // Ask again once the API says it may (rate limit, sources unreachable).
-        if (err instanceof KxError && (err.code === 'sources_unavailable' || err.code === 'rate_limited') && err.retryAfterSeconds) {
-          window.setTimeout(() => setQuoteNonce((n) => n + 1), Math.min(err.retryAfterSeconds, 120) * 1000);
+        const transient = isTransientError(err);
+        const failures = transient ? failuresRef.current.count + 1 : 0;
+        failuresRef.current = { key, count: failures };
+
+        const shown = offerRef.current;
+        if (transient && shown && shown.key === key && shown.nonce === nonce && shown.expiresAt > Date.now()) {
+          showOffer({ ...shown, refreshFailed: true });
+          setQuoteFailure(null);
+          return;
         }
+
+        showOffer(null);
+        let retry: { at: number; seconds: number } | null = null;
+        if (err instanceof KxError && (err.code === 'sources_unavailable' || err.code === 'rate_limited' || err.status === 429)) {
+          const seconds = quoteRetryDelay(err.retryAfterSeconds, failures);
+          cancelRetry();
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            setQuoteNonce((n) => n + 1);
+          }, seconds * 1000);
+          retry = { at: Date.now() + seconds * 1000, seconds };
+        }
+        setQuoteFailure({ err, retry });
       } finally {
         if (!ctrl.signal.aborted) setQuoting(false);
       }
+    };
+
+    setQuoting(true);
+    let stopWaiting = () => {};
+    const timer = window.setTimeout(() => {
+      stopWaiting = whenVisible(() => void send());
     }, QUOTE_DEBOUNCE_MS);
     return () => {
       window.clearTimeout(timer);
+      stopWaiting();
       ctrl.abort();
+      cancelRetry();
     };
-    // nameOf only shapes error text; it must not trigger a new quote.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prefsLoaded, from?.key, to?.key, amount, amountSide, quoteRateType, excludedKey, freezeProtection, noServingSource, quoteNonce]);
+  }, [prefsLoaded, quoteKey, quoteNonce]);
 
   // A quote is usable until expires_at: then ask for a new one (only while the
-  // page is visible, to spare the API budget).
+  // page is visible, to spare the API budget). Not while the quote effect has
+  // a request on the way (quoting: debounced, waiting for the tab to be
+  // visible, or sent): that request replaces the offer anyway (an expired
+  // offer is never kept). Asking now would send a second request, often on
+  // the same visibilitychange as the first: the first is then aborted in the
+  // browser, but it may already have reached the API, which counts it against
+  // the offer limits.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), 1000);
@@ -374,7 +497,7 @@ export default function SwapForm() {
   const expiresIn = quote && quoteExpiresAt !== null ? Math.max(0, Math.ceil((quoteExpiresAt - now) / 1000)) : null;
   const quoteExpired = expiresIn !== null && expiresIn <= 0;
   useEffect(() => {
-    if (!quoteExpired || step === 'submitting' || step === 'checking' || pending) return;
+    if (!quoteExpired || quoting || step === 'submitting' || step === 'checking' || pending) return;
     if (document.visibilityState === 'visible') {
       setQuoteNonce((n) => n + 1);
       return;
@@ -384,10 +507,28 @@ export default function SwapForm() {
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [quoteExpired, step, pending]);
+  }, [quoteExpired, quoting, step, pending]);
 
   // The quote on screen must be for the pair and rate type on screen.
   const liveQuote = quote && from && to && quoteMatches(quote, from, to, quoteRateType) ? quote : null;
+  /** The offer stayed after a failed refresh (see the quote effect): noted while it is for the inputs on screen. */
+  const refreshFailed = !!offer?.refreshFailed && offer.key === quoteKey;
+
+  // The last failed request as the user reads it. While the form waits to ask
+  // again, "Trying again in N s" counts down to that timer (`now` ticks once a
+  // second and may lag by up to one: never more than the wait itself).
+  // Screen readers read a live region out again on every change of its text,
+  // so the counting text is aria-hidden: they hear quoteErrorSpoken instead,
+  // the same message with the wait the request failed with, once per failure.
+  const nextRetry = quoteFailure?.retry;
+  const retryIn = nextRetry ? Math.min(nextRetry.seconds, Math.max(1, Math.ceil((nextRetry.at - now) / 1000))) : undefined;
+  const quoteError: DescribedError | null = quoteFailure ? describeKxError(quoteFailure.err, nameOf, { retryInSeconds: retryIn }) : null;
+  const quoteErrorSpoken = quoteFailure && nextRetry ? describeKxError(quoteFailure.err, nameOf, { retryInSeconds: nextRetry.seconds }).message : null;
+  // The same for "Offer valid for N s" in the Offer section (a live region):
+  // screen readers hear the time of day the offer ends, which stays true.
+  const validUntil = quoteExpiresAt !== null ? new Date(quoteExpiresAt).toLocaleTimeString('en', { timeStyle: 'medium' }) : null;
+  const failedWith = quoteFailure?.err;
+  const quoteErrorRaw = failedWith instanceof KxError ? failedWith : null;
 
   // ------------------------------------------------------------------ addresses
   const [address, setAddress] = useState('');
@@ -996,7 +1137,22 @@ export default function SwapForm() {
                 <span className="tabular">
                   1 {to.ticker} = {invertRate(liveQuote.rate)} {from.ticker}
                 </span>
-                {expiresIn !== null && <span className="tabular">{quoting ? 'Updating...' : `Offer valid for ${expiresIn} s`}</span>}
+                {expiresIn !== null && (
+                  <span className="tabular">
+                    {quoting ? (
+                      'Updating...'
+                    ) : (
+                      <>
+                        <span className="visually-hidden">
+                          {refreshFailed ? `Could not refresh the offer: it stays valid until ${validUntil}` : `Offer valid until ${validUntil}`}
+                        </span>
+                        <span aria-hidden="true">
+                          {refreshFailed ? `Could not refresh the offer: it stays valid for ${expiresIn} s` : `Offer valid for ${expiresIn} s`}
+                        </span>
+                      </>
+                    )}
+                  </span>
+                )}
                 {duration && <span>Typical time {duration}</span>}
               </div>
               {liveQuote.warnings.length > 0 && (
@@ -1030,7 +1186,14 @@ export default function SwapForm() {
             </p>
           ) : quoteError && !quoting && !amountError ? (
             <div className="alert alert-error" role="alert">
-              {quoteError.message}
+              {quoteErrorSpoken !== null ? (
+                <>
+                  <span className="visually-hidden">{quoteErrorSpoken}</span>
+                  <span aria-hidden="true">{quoteError.message}</span>
+                </>
+              ) : (
+                quoteError.message
+              )}
               {variableRateMayHelp && (
                 <>
                   {' '}
