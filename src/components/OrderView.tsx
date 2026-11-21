@@ -1,9 +1,17 @@
 'use client';
 
 // The order page: GET /orders/{id}, polled every 15 s while the tab is
-// visible, until `is_final`. Shows what to send (deposit), where the order
-// stands (status, status_detail), the transactions, and who executes it: the
-// order's source with its notice, and Kotova X as the provider.
+// visible, until `is_final` (and for 10 minutes after an order action, even
+// when final). Shows what to send (deposit), where the order stands (status,
+// status_detail), the transactions, and who executes it: the order's source
+// with its notice, and Kotova X as the provider.
+//
+// What the end user can do for the order comes from its `actions`
+// (lib/kx/order-actions.ts): a choice (continue or refund) or a refund
+// address, made here through the proxy (OrderActions.tsx). The hosted order
+// page (resolve_url, order_url) stays as a fallback link. With no actions,
+// the page only says where the order stands and, from
+// status_detail.auto_resolution, what happens next.
 
 import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -11,20 +19,24 @@ import { QRCodeSVG } from 'qrcode.react';
 import ApiIcon from './ApiIcon';
 import CopyButton from './CopyButton';
 import KotovaXMark from './KotovaXMark';
+import OrderActions, { type ActionMessage, type RefundLeg } from './OrderActions';
 import { NoticeText } from './SourceNotice';
 import { useCatalog } from '@/lib/kx/use-catalog';
 import { legKey } from '@/lib/kx/catalog';
 import { isLightningPayout } from '@/lib/kx/lightning';
 import { kx, KxError } from '@/lib/kx/client';
 import { describeKxError, type DescribedError } from '@/lib/kx/errors';
+import { actionPlan, actionRequiredBody, actionSituation, autoOutcome, expiredActionText, resolveDeadline } from '@/lib/kx/order-actions';
 import { SUPPORT_CONTACT } from '@/lib/support';
 import { trimAmount } from '@/lib/kx/decimal';
 import { findRecentOrder, type RecentOrder } from '@/lib/kx/recent-orders';
 import { safeHttpsUrl } from '@/lib/kx/safe-url';
 import { formatCountdown, formatDuration, formatTime, shortAddress } from '@/lib/format';
-import type { Order, OrderStatus } from '@/lib/kx/types';
+import type { Order, OrderAction, OrderStatus } from '@/lib/kx/types';
 
 const POLL_MS = 15_000;
+/** After an order action, keep reading the order this long even if it reads as final: its status follows once the source moves on. */
+const FOLLOW_MS = 10 * 60_000;
 const ORDER_ID = /^X-[A-Z0-9]{6}$/;
 
 const STATUS_LABEL: Record<OrderStatus, string> = {
@@ -148,7 +160,28 @@ export default function OrderView({ id: rawId }: { id: string }) {
   const [recent, setRecent] = useState<RecentOrder | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [qrTab, setQrTab] = useState<'address' | 'memo'>('address');
+  /**
+   * The last order action's outcome, with the situation it answered
+   * (actionSituation): shown while the order keeps its status, reason and
+   * what it offers.
+   */
+  const [actionMessage, setActionMessage] = useState<(ActionMessage & { situation: string }) | null>(null);
+  /** The next read, while one is waiting (null while a read runs or once polling stopped). */
   const timerRef = useRef<number | null>(null);
+  /** The poll loop's controls while it runs: read now, or read in `ms` (after an order action). */
+  const pollRef = useRef<{ now: () => void; after: (ms: number) => void } | null>(null);
+  /** Counts the order actions' answers: a read sent before one of them is out of date. */
+  const epochRef = useRef(0);
+  /** Until then the order is read even when it reads as final (FOLLOW_MS after an order action). */
+  const followUntilRef = useRef(0);
+  /** The same time, for the footer. */
+  const [followUntil, setFollowUntil] = useState(0);
+  /**
+   * Set after an order action whose outcome is unknown: the next read keys
+   * the action's message to the order it shows, so the message stays until
+   * the order moves on (and says so when it no longer waits for a choice).
+   */
+  const rekeyRef = useRef(false);
 
   useEffect(() => setRecent(findRecentOrder(id)), [id]);
 
@@ -157,52 +190,104 @@ export default function OrderView({ id: rawId }: { id: string }) {
     return () => window.clearInterval(tick);
   }, []);
 
-  // Poll until is_final. A read may refresh the order from its source first,
-  // so 15 s is the polite interval.
+  // Poll until is_final, and for FOLLOW_MS after an order action even when
+  // final. A read may refresh the order from its source first, so 15 s is the
+  // polite interval. One read at a time, one timer at most: a read asked for
+  // while one runs is made right after it.
   useEffect(() => {
     if (!validId) return;
     let stopped = false;
+    let running = false;
+    let again = false;
     const ctrl = new AbortController();
+    const clear = () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    };
     const schedule = (ms: number) => {
-      if (!stopped) timerRef.current = window.setTimeout(load, ms);
+      if (stopped) return;
+      clear();
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        void load();
+      }, ms);
     };
     async function load() {
+      if (running) {
+        again = true;
+        return;
+      }
       if (document.visibilityState !== 'visible') {
         schedule(POLL_MS);
         return;
       }
+      running = true;
+      const epoch = epochRef.current;
+      let next: number | null = POLL_MS;
       try {
         const res = await kx.order(id, undefined, ctrl.signal);
         if (stopped) return;
-        setOrder(res.data);
-        setError(null);
-        setNotFound(false);
-        setLastUpdated(Date.now());
-        if (!res.data.is_final) schedule(POLL_MS);
+        // An order action answered while this read ran: its order is newer.
+        if (epoch === epochRef.current) {
+          setOrder(res.data);
+          setError(null);
+          setNotFound(false);
+          setLastUpdated(Date.now());
+          if (rekeyRef.current) {
+            rekeyRef.current = false;
+            const readPlan = actionPlan(res.data.actions);
+            const answered = actionSituation(res.data.status, res.data.status_detail, readPlan);
+            setActionMessage((m) =>
+              !m
+                ? m
+                : readPlan.kind === 'none'
+                  ? { tone: 'success', text: 'The order no longer waits for a choice. Its status updates here.', situation: answered }
+                  : { ...m, situation: answered },
+            );
+          }
+          if (res.data.is_final && Date.now() >= followUntilRef.current) next = null;
+        }
       } catch (err) {
         if (stopped || (err instanceof DOMException && err.name === 'AbortError')) return;
         if (err instanceof KxError && err.code === 'order_not_found') {
           setNotFound(true);
-          return;
-        }
-        if (err instanceof KxError && err.code === 'order_archived') {
+          next = null;
+        } else if (err instanceof KxError && err.code === 'order_archived') {
           // 90 days after creation the API stops returning the order for good:
           // drop what is on screen (its deposit details no longer apply), say
           // so, and stop polling — also on a later tab refocus.
-          timerRef.current = null;
           setOrder(null);
           setError(describeKxError(err));
-          return;
+          next = null;
+        } else {
+          setError(describeKxError(err));
+          const wait = err instanceof KxError && err.retryAfterSeconds ? err.retryAfterSeconds * 1000 : POLL_MS * 2;
+          next = Math.max(wait, POLL_MS);
         }
-        setError(describeKxError(err));
-        const wait = err instanceof KxError && err.retryAfterSeconds ? err.retryAfterSeconds * 1000 : POLL_MS * 2;
-        schedule(Math.max(wait, POLL_MS));
+      } finally {
+        running = false;
       }
+      if (again) {
+        again = false;
+        if (next !== null) next = 0;
+      }
+      if (next !== null) schedule(next);
     }
+    pollRef.current = {
+      now: () => {
+        if (stopped) return;
+        clear();
+        void load();
+      },
+      // A read under way is out of date (epochRef) and schedules the next one itself.
+      after: (ms) => {
+        if (!stopped && !running) schedule(ms);
+      },
+    };
     void load();
     const onVisible = () => {
       if (document.visibilityState === 'visible' && timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
+        clear();
         void load();
       }
     };
@@ -210,10 +295,44 @@ export default function OrderView({ id: rawId }: { id: string }) {
     return () => {
       stopped = true;
       ctrl.abort();
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      clear();
+      pollRef.current = null;
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [id, validId]);
+
+  /** An order action answered with the order: show it and keep reading it (also when it reads as final). */
+  const onActionOrder = (next: Order, message: string) => {
+    epochRef.current += 1;
+    followUntilRef.current = Date.now() + FOLLOW_MS;
+    setFollowUntil(followUntilRef.current);
+    setOrder(next);
+    setError(null);
+    setLastUpdated(Date.now());
+    setActionMessage({ tone: 'success', text: message, situation: actionSituation(next.status, next.status_detail, actionPlan(next.actions)) });
+    pollRef.current?.after(POLL_MS);
+  };
+
+  /** After an order action's error: read the order again, showing `actions` (from a 409) until then. */
+  const onActionRefresh = (actions: OrderAction[] | null, followUp: boolean) => {
+    if (followUp) {
+      followUntilRef.current = Date.now() + FOLLOW_MS;
+      setFollowUntil(followUntilRef.current);
+      // A read already under way started before the action: drop it, and let
+      // the next one carry the message (rekeyRef).
+      epochRef.current += 1;
+      rekeyRef.current = true;
+    }
+    if (actions) {
+      setOrder((o) => (o ? { ...o, actions } : o));
+      // The message just shown (action_not_available) answers the order with these actions.
+      if (order) {
+        const answered = actionSituation(order.status, order.status_detail, actionPlan(actions));
+        setActionMessage((m) => (m ? { ...m, situation: answered } : m));
+      }
+    }
+    pollRef.current?.now();
+  };
 
   // Names and icons from the catalogue (the order carries identifiers only).
   const legInfo = (currency: string, network: string) => {
@@ -223,6 +342,7 @@ export default function OrderView({ id: rawId }: { id: string }) {
       networkName: leg?.networkName ?? network,
       icon: leg?.icon ?? null,
       lightning: isLightningPayout(leg),
+      memo: leg?.memo ?? null,
     };
   };
 
@@ -283,6 +403,21 @@ export default function OrderView({ id: rawId }: { id: string }) {
   const resolveUrl = safeHttpsUrl(detail?.resolve_url);
   const trackingUrl = safeHttpsUrl(order.source.tracking_url);
   const orderUrl = safeHttpsUrl(order.order_url);
+  // What the order offers now. A refund goes back to the network the deposit
+  // came from: its memo comes from the catalogue (or, before that loads, from
+  // the deposit's own memo).
+  const plan = actionPlan(order.actions);
+  const refundLeg: RefundLeg = {
+    ticker: from.ticker,
+    networkName: from.networkName,
+    memoSupported: from.memo?.supported ?? !!order.deposit.memo_label,
+    memoLabel: from.memo?.label || order.deposit.memo_label || 'memo',
+  };
+  const expiredText = expiredActionText(order.status, plan, from.networkName, now);
+  // What happens on its own when there is no choice to make (after one was made, for example).
+  const outcome = autoOutcome(detail, order.refund.address);
+  const situation = actionSituation(order.status, detail, plan);
+  const shownMessage = actionMessage && actionMessage.situation === situation ? actionMessage : null;
 
   return (
     <div className="stack">
@@ -405,21 +540,21 @@ export default function OrderView({ id: rawId }: { id: string }) {
                   <p>
                     <strong>{reason.title}</strong>
                   </p>
-                  <p>{reason.body(order.source.name)}</p>
-                  {SUPPORT_REASONS.has(detail.reason) && !resolveUrl && (
+                  <p>{actionRequiredBody(detail.reason, plan, order.source.name, from.networkName, reason.body(order.source.name))}</p>
+                  {SUPPORT_REASONS.has(detail.reason) && plan.kind === 'none' && !resolveUrl && (
                     <p style={{ marginTop: 6 }}>
                       Contact {SUPPORT_CONTACT} with the order id {order.id}.
                     </p>
                   )}
-                  {detail.auto_resolution && (
-                    <p style={{ marginTop: 6 }}>
-                      {detail.auto_resolution === 'refund'
-                        ? `If nobody chooses, the deposit is refunded${order.refund.address ? ` to ${order.refund.address}` : ''} at ${formatTime(detail.auto_resolution_at)}.`
-                        : `If nobody chooses, the swap continues at the source's current rate at ${formatTime(detail.auto_resolution_at)}.`}
-                    </p>
+                  {/* With a choice to make: what happens without one, and by when. Without: only the outcome. */}
+                  {plan.kind === 'resolve' ? (
+                    <p style={{ marginTop: 6 }}>{resolveDeadline(detail, plan.offer, now)}</p>
+                  ) : (
+                    outcome && <p style={{ marginTop: 6 }}>{outcome}</p>
                   )}
-                  {!detail.auto_resolution && resolveUrl && <p style={{ marginTop: 6 }}>Nothing happens on its own: a choice is needed.</p>}
-                  {resolveUrl && (
+                  {/* Without actions the app cannot choose; the hosted page may still offer it
+                      (an API that sets resolve_url without actions), unless the outcome is decided. */}
+                  {plan.kind === 'none' && resolveUrl && !outcome && (
                     <p style={{ marginTop: 10 }}>
                       <a className="btn btn-primary" href={resolveUrl} target="_blank" rel="noopener noreferrer">
                         Choose how to proceed
@@ -432,13 +567,39 @@ export default function OrderView({ id: rawId }: { id: string }) {
               {order.status === 'expired' && (
                 <>
                   <p>No deposit arrived in time.</p>
-                  {!order.is_final && <p className="muted">If you did send funds, keep this page open: a late deposit can still revive the order.</p>}
-                  <p>
-                    <Link href="/" className="btn">
-                      New swap
-                    </Link>
-                  </p>
+                  {expiredText ? (
+                    <p>{expiredText}</p>
+                  ) : (
+                    !order.is_final && <p className="muted">If you did send funds, keep this page open: a late deposit can still revive the order.</p>
+                  )}
                 </>
+              )}
+              {plan.kind !== 'none' && (
+                <OrderActions
+                  key={plan.kind}
+                  order={order}
+                  plan={plan}
+                  leg={refundLeg}
+                  now={now}
+                  hostedUrl={resolveUrl ?? orderUrl}
+                  onOrder={onActionOrder}
+                  onRefresh={onActionRefresh}
+                  onMessage={(m) => setActionMessage(m ? { ...m, situation } : null)}
+                />
+              )}
+              {(plan.kind !== 'none' || shownMessage) && (
+                <div role="status" aria-live="polite" aria-atomic="true">
+                  {shownMessage && (
+                    <div className={shownMessage.tone === 'success' ? 'alert alert-success' : 'alert alert-error'}>{shownMessage.text}</div>
+                  )}
+                </div>
+              )}
+              {order.status === 'expired' && (
+                <p>
+                  <Link href="/" className="btn">
+                    New swap
+                  </Link>
+                </p>
               )}
               {order.status === 'completed' && (
                 <p>
@@ -554,7 +715,7 @@ export default function OrderView({ id: rawId }: { id: string }) {
         <NoticeText notice={order.source.notice} />
       </div>
       <p className="small faint tabular">
-        {order.is_final
+        {order.is_final && now >= followUntil
           ? 'This order is final: no more updates.'
           : `Updates every ${POLL_MS / 1000} s while this tab is visible. Last update ${lastUpdated ? new Date(lastUpdated).toLocaleTimeString('en') : '-'}.`}
       </p>

@@ -12,6 +12,8 @@ import type {
   OrderRequest,
   Quote,
   QuoteRequest,
+  RefundAddressRequest,
+  ResolveRequest,
   SourceList,
   ValidateAddressRequest,
 } from './types';
@@ -70,8 +72,15 @@ export interface KxResponse<T> {
  */
 const CREATE_ORDER_TIMEOUT_MS = 120_000;
 
+/**
+ * An order action asks the source (up to 30 s at the API); the proxy waits up
+ * to 35 s. Without an answer by then the outcome is unknown: the page reads
+ * the order again before anything is sent a second time.
+ */
+const ORDER_ACTION_TIMEOUT_MS = 45_000;
+
 async function call<T>(
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'PUT',
   path: string,
   opts: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<KxResponse<T>> {
@@ -128,6 +137,12 @@ export const kx = {
     call<Order>('POST', 'orders', { body, headers: { 'Idempotency-Key': idempotencyKey }, timeoutMs: CREATE_ORDER_TIMEOUT_MS }),
   order: (id: string, lang: Lang = UI_LANG, signal?: AbortSignal) =>
     call<Order>('GET', `orders/${encodeURIComponent(id)}?lang=${lang}`, { signal }),
+  /** The end user's choice (an order whose `actions` list `resolve`); answers the order. */
+  resolveOrder: (id: string, body: ResolveRequest, lang: Lang = UI_LANG) =>
+    call<Order>('POST', `orders/${encodeURIComponent(id)}/resolve?lang=${lang}`, { body, timeoutMs: ORDER_ACTION_TIMEOUT_MS }),
+  /** A refund address for the order (its `actions` list `set_refund_address`); answers the order. */
+  setRefundAddress: (id: string, body: RefundAddressRequest, lang: Lang = UI_LANG) =>
+    call<Order>('PUT', `orders/${encodeURIComponent(id)}/refund-address?lang=${lang}`, { body, timeoutMs: ORDER_ACTION_TIMEOUT_MS }),
 };
 
 /** A fresh Idempotency-Key (8 to 64 of A-Z a-z 0-9 _ - : .). */

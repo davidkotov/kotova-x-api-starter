@@ -187,7 +187,7 @@ export interface paths {
          *
          *     A quote pins its sources and the pair; it does not lock a rate. The order's own amounts are canonical. Quotes are served from a shared cache for up to 30 s (fixed) or 60 s (variable) (`X-Kotova-Quote-Cache: hit`); quotes that ask the sources count against the fan-out allowance (429 `details.reason: fanout`).
          *
-         *     Without a quote: 422 `amount_below_min` / `amount_above_max` with the bounds, 503 `sources_unavailable` when sources could not be reached (retry after 10 s), 422 `pair_unavailable`, or 422 `no_source_available` with the filter reasons.
+         *     Without a quote: 422 `amount_below_min` / `amount_above_max` with the bounds, 503 `sources_unavailable` when sources could not be asked right now (retry after `Retry-After`: 10 s, or with `details.reason: upstream_budget` an estimate of the seconds until the first of `details.sources` takes a quote again), 422 `pair_unavailable`, or 422 `no_source_available` with the filter reasons.
          *
          *     **Lightning.** To pay out to Lightning (`to.network: lightning`), quote the invoice's exact amount: `amount_type: to` and `rate_type: fixed` (else 400 `invalid_request`, reason `lightning_requires_amount_type_to` / `lightning_requires_fixed`). Only a source that creates for an exact receive amount serves it (today FF.io). The order's `to_address` is then the invoice.
          */
@@ -462,7 +462,7 @@ export interface components {
              *     - `unknown_currency`, `currency_unavailable`: `side` (`from` | `to`; absent on /addresses/validate), `currency`, `network`. `same_currency`: `currency`, `network`. `pair_unavailable`: `from`, `to`.
              *     - `no_source_available`: `reasons` [{`reason`, `sources`}] with `reason` one of `excluded_by_request`, `freeze_protection`, `rate_type_unsupported`, `end_user_ip_required`, `refund_address_required`, `create_budget_exhausted` (extensible).
              *     - `amount_below_min`, `amount_above_max`: `min_from_amount`, `max_from_amount` (null = no maximum), `currency`, `network` — always in from-units.
-             *     - `sources_unavailable`: `retry_after_seconds`.
+             *     - `sources_unavailable`: `retry_after_seconds` (as in `Retry-After`). When quote caps were all that kept the sources out — your account's per-source cap (SideShift 6, FF.io 15 live quotes per minute), the API quota all accounts share, or the source's overall quota — usually also `reason: upstream_budget` and `sources` (their slugs): `Retry-After` is then an estimate of the seconds (1-120) until the first of them takes a quote again. A retry can still be refused when other quotes use the cap meanwhile (your account's quotes for other users, or other accounts' quotes on the shared quota); the new answer carries the remaining wait. `reason` is extensible; without it (which can still be a cap), retry after 10 s.
              *     - `quote_not_found`, `quote_expired` (+ `expires_at`), `quote_already_used` (+ `order_id`, null while unknown): `quote_id`.
              *     - `order_not_found`, `order_archived`: `id`.
              *     - `action_not_available`: `id`, `actions` (what the order offers now), `resolution` when one was asked for, `reason: in_progress` while another action on the order runs. `refund_address_locked`: `id`, `field`. `source_not_ready`: `id`, `source`, `source_message`.
@@ -931,9 +931,9 @@ export interface components {
          *
          *     - `amount_mismatch`: the deposit differs from the order (or is outside the source's limits).
          *     - `late_deposit`: the deposit arrived after the order expired.
-         *     - `source_review`: the source holds the order for a review and resolves it itself.
+         *     - `source_review`: the source holds the order for a review and resolves it itself. A SideShift order without a refund address offers `set_refund_address` in its `actions` (and `resolve_url` is set): the address is recorded without a refund, as the shift may still complete.
          *     - `payout_on_hold`: the source reports the swap done but holds the payout (FF.io), or could not send it yet and is handling it (Chainflip). Contact api@kotova.io with the order id.
-         *     - `refund_address_rejected`: the source refused the refund address; the end user enters a new one at `resolve_url`.
+         *     - `refund_address_rejected`: the source refused the refund address, and it was removed. When the order's `actions` offer it, the end user gives a new one there or at `resolve_url`.
          *     - `deposit_below_minimum`: the deposit was below the source's minimum deposit (Chainflip). It is neither swapped nor refunded. A new deposit of at least the minimum to the same deposit address, within 24 hours of the order's creation, is swapped on its own; deposits do not add up. Contact api@kotova.io with the order id about the earlier deposit.
          *     - `deposit_not_processed`: the source did not process the deposit (Chainflip); it was not swapped. Contact api@kotova.io with the order id.
          *     - `deposit_rejected`: the source rejected the deposit and refunds it to the refund address (Chainflip; status `refunding`, then `refunded`).
@@ -956,7 +956,7 @@ export interface components {
             auto_resolution_at: components["schemas"]["Timestamp"] | null;
             /**
              * Format: uri
-             * @description The order page, where the end user can choose; null when there is nothing to choose.
+             * @description For `action_required`: the order page, set exactly when the order's `actions` are non-empty — the page offers the end user the same ones (a choice, or a refund address); null when `actions` is empty. Always null for `refunding`.
              */
             resolve_url: string | null;
         };
@@ -1022,7 +1022,7 @@ export interface components {
             };
             /**
              * Format: uri
-             * @description The order page for the end user; it opens after entering the recipient address, for 90 days after the order is created. Optional to show: to keep the end user in your app, show the order from GET /orders/{id} and send them to `status_detail.resolve_url` only when the order needs a decision.
+             * @description The order page for the end user; it opens after entering the recipient address, for 90 days after the order is created. Optional to show: to keep the end user in your app, show the order from GET /orders/{id} and send them to `status_detail.resolve_url` only when it is set (an `action_required` order with `actions`). An `expired` order has no `status_detail`; when it has `actions` (an FF.io late deposit within 24 hours of the expiry, a SideShift order without a refund address), act on them through the API or send the end user to `order_url`.
              */
             order_url: string;
             estimated_duration_seconds: number | null;
@@ -1030,7 +1030,7 @@ export interface components {
             partner_order_id: components["schemas"]["PartnerOrderId"] | null;
             /** @description The end user's address for Kotova's order e-mails, as you set it; null when none. */
             notification_email: string | null;
-            /** @description What you can do for the order now, on your end user's instruction; empty when nothing (and always for archived orders). */
+            /** @description What you can do for the order now, on your end user's instruction; empty when nothing (and always for archived orders). For `action_required`, `status_detail.resolve_url` is set exactly when this is non-empty. */
             actions: components["schemas"]["OrderAction"][];
             provider: components["schemas"]["Provider"];
             source: components["schemas"]["OrderSource"];
@@ -2278,7 +2278,7 @@ export interface operations {
                 };
             };
             500: components["responses"]["InternalError"];
-            /** @description `sources_unavailable`: no source could be reached (retry after `Retry-After`); `service_unavailable`: the API is unavailable. */
+            /** @description `sources_unavailable`: no source could be asked right now; retry after `Retry-After`. That is 10 s, unless `details.reason` is `upstream_budget`: a quote cap of `details.sources` is used up for the moment — your account's per-source cap (SideShift 6, FF.io 15 live quotes per minute), the API quota all accounts share, or the source's overall quota — and `Retry-After` is an estimate of the seconds (1-120) until the first of them takes a quote again. A retry can still be refused when other quotes use the cap meanwhile (your account's quotes for other users, or other accounts' quotes on the shared quota); the new answer carries the remaining wait. Caps are usually reported this way, but a `sources_unavailable` without `reason` can still be one. `service_unavailable`: the API is unavailable. */
             503: {
                 headers: {
                     "X-Request-Id": components["headers"]["X-Request-Id"];

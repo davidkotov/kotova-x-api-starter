@@ -5,12 +5,20 @@
 // forwards needs the key (only GET /health and the rates feed are keyless at
 // the API, and this app uses neither).
 //
-//   GET  /api/kx/currencies            GET  /currencies          cached 60 s (weight 1 per API call)
-//   GET  /api/kx/sources?lang=         GET  /sources             cached 60 s (weight 1 per API call)
-//   POST /api/kx/quote                 POST /quote               end_user_ip added here
-//   POST /api/kx/addresses/validate    POST /addresses/validate
-//   POST /api/kx/orders                POST /orders              Idempotency-Key passed on
-//   GET  /api/kx/orders/X-XXXXXX?lang= GET  /orders/{id}          only orders created in this browser
+//   GET  /api/kx/currencies                           GET  /currencies                   cached 60 s (weight 1 per API call)
+//   GET  /api/kx/sources?lang=                        GET  /sources                      cached 60 s (weight 1 per API call)
+//   POST /api/kx/quote                                POST /quote                        end_user_ip added here
+//   POST /api/kx/addresses/validate                   POST /addresses/validate
+//   POST /api/kx/orders                               POST /orders                       Idempotency-Key passed on
+//   GET  /api/kx/orders/X-XXXXXX?lang=                GET  /orders/{id}                  only orders created in this browser
+//   POST /api/kx/orders/X-XXXXXX/resolve?lang=        POST /orders/{id}/resolve          only orders created in this browser
+//   PUT  /api/kx/orders/X-XXXXXX/refund-address?lang= PUT  /orders/{id}/refund-address   only orders created in this browser
+//
+// The last two are the order actions (weight 10 each at the API): the end
+// user's choice for an order that needs one, and a refund address for an
+// order that lacks it. The order page offers them when the order's `actions`
+// list them. No end_user_ip is sent: the API uses the one stored with the
+// order when it was created.
 //
 // Only JSON answers are passed back (anything else becomes a 502
 // upstream_invalid_response), with the headers the page needs: Retry-After,
@@ -47,7 +55,7 @@ export const runtime = 'nodejs';
 // allow it; see README, "Before you deploy").
 export const maxDuration = 110;
 
-type Method = 'get' | 'post';
+type Method = 'get' | 'post' | 'put';
 
 /** Every (path, method) pair the vendored OpenAPI document defines. */
 type ApiOperation = {
@@ -76,6 +84,9 @@ const ROUTES: readonly Route[] = [
   { path: '/orders', method: 'post', keyed: true, timeoutMs: 100_000 },
   // A read may refresh the order from its source first.
   { path: '/orders/{id}', method: 'get', keyed: true, lang: true, timeoutMs: 20_000 },
+  // The order actions ask the source (the API's own limit is 30 s).
+  { path: '/orders/{id}/resolve', method: 'post', keyed: true, lang: true, timeoutMs: 35_000 },
+  { path: '/orders/{id}/refund-address', method: 'put', keyed: true, lang: true, timeoutMs: 35_000 },
 ];
 
 const ORDER_ID = /^X-[A-Z0-9]{6}$/i;
@@ -98,6 +109,11 @@ const PASS_HEADERS = [
   'x-ratelimit-reset',
   'x-kotova-weight',
 ];
+
+/** Where a route's path has the order id ({id}), as an index into its segments; -1 when it has none. */
+function orderIdIndex(route: Route): number {
+  return route.path.split('/').slice(1).indexOf('{id}');
+}
 
 function matchRoute(method: string, segments: string[]): Route | null {
   const m = method.toLowerCase();
@@ -142,6 +158,7 @@ function limitNames(route: Route): LimitName[] {
   if (route.path === '/quote') return ['quote', 'all'];
   if (route.path === '/addresses/validate') return ['validate', 'all'];
   if (route.path === '/orders/{id}') return ['order_status', 'all'];
+  if (route.path === '/orders/{id}/resolve' || route.path === '/orders/{id}/refund-address') return ['order_action', 'all'];
   return ['all'];
 }
 
@@ -154,7 +171,8 @@ function notConfigured(problem: string) {
 // ----------------------------------------------------------------------------- request checks
 
 /**
- * Quotes and orders spend your budget: only this app's own pages may POST.
+ * Quotes, orders and order actions spend your budget: only this app's own
+ * pages may POST or PUT.
  * Sec-Fetch-Site (sent by current browsers) must be same-origin. With
  * APP_ORIGIN set, Origin must be one of those origins; otherwise an Origin
  * header, when present, must match the Host (or X-Forwarded-Host) header.
@@ -319,10 +337,12 @@ async function catalogue(route: Route, url: URL, headers: Headers): Promise<Resp
 async function handle(req: NextRequest, rawSegments: string[]): Promise<Response> {
   const route = matchRoute(req.method, rawSegments);
   if (!route) return proxyError(404, 'not_found', 'This app does not forward that endpoint.');
-  // Order ids are upper case at the API.
-  const segments = route.path === '/orders/{id}' ? [rawSegments[0], rawSegments[1].toUpperCase()] : rawSegments;
+  // Order ids are upper case at the API (and in the order cookie).
+  const idAt = orderIdIndex(route);
+  const segments = idAt >= 0 ? rawSegments.map((s, i) => (i === idAt ? s.toUpperCase() : s)) : rawSegments;
+  const orderId = idAt >= 0 ? segments[idAt] : null;
 
-  if (route.method === 'post') {
+  if (route.method !== 'get') {
     if (!originAllowed(req)) return proxyError(403, 'forbidden_origin', "Requests must come from this app's own pages.");
     const contentType = (req.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
     if (contentType !== 'application/json') {
@@ -353,8 +373,8 @@ async function handle(req: NextRequest, rawSegments: string[]): Promise<Response
   if (!base.ok) return notConfigured(base.problem);
   const key = route.keyed ? apiKey() : null;
   if (route.keyed && !key) return notConfigured('KOTOVA_API_KEY is not set on the server. See .env.example.');
-  // Orders are opened only by the browser that created them (signed cookie).
-  // The cached catalogue does not use the cookie.
+  // Orders are opened and acted on only by the browser that created them
+  // (signed cookie). The cached catalogue does not use the cookie.
   const secret = route.keyed && !route.cacheMs ? sessionSecret() : null;
   if (secret && !secret.ok) return notConfigured(secret.problem);
 
@@ -366,14 +386,18 @@ async function handle(req: NextRequest, rawSegments: string[]): Promise<Response
 
   if (route.cacheMs) return catalogue(route, url, headers);
 
+  // Every route with an order id (the read and the order actions): only an
+  // order in this browser's cookie, else 404 without calling the API. The key
+  // could read or act on any order of your account.
   const createdHere = secret?.ok ? readOrderIds(req.cookies.get(ORDERS_COOKIE)?.value, secret.secret) : [];
-  if (route.path === '/orders/{id}' && !createdHere.includes(segments[1])) {
-    return proxyError(404, 'order_not_found', 'This app shows only the orders created in this browser.', { id: segments[1] });
+  if (orderId !== null && !createdHere.includes(orderId)) {
+    const what = route.method === 'get' ? 'shows only' : 'acts only on';
+    return proxyError(404, 'order_not_found', `This app ${what} the orders created in this browser.`, { id: orderId });
   }
 
   let body: string | undefined;
   let quoteBody: Record<string, unknown> | null = null;
-  if (route.method === 'post') {
+  if (route.method !== 'get') {
     const raw = await readBody(req, MAX_BODY_BYTES);
     if (!raw.ok) return proxyError(413, 'payload_too_large', 'The request body is too large.', { max_bytes: MAX_BODY_BYTES });
     let json: unknown;
@@ -455,7 +479,8 @@ function noteForIntegrator(route: Route, segments: string[], json: unknown): voi
     console.warn(`[kx] POST /orders ${requestId}: the source may hold the order (${String(reason)}). Write to api@kotova.io with this request id.`);
     return;
   }
-  if (route.path === '/orders/{id}' && json && typeof json === 'object') {
+  // The read and the order actions answer with the order.
+  if (orderIdIndex(route) >= 0 && json && typeof json === 'object') {
     const detail = (json as { status_detail?: { reason?: unknown } | null }).status_detail;
     if (detail?.reason === 'payout_on_hold') {
       warnOnce(`Order ${segments[1]}: the source holds the payout (payout_on_hold). Write to api@kotova.io with the order id.`);
@@ -487,5 +512,9 @@ export async function GET(req: NextRequest, ctx: Ctx) {
 }
 
 export async function POST(req: NextRequest, ctx: Ctx) {
+  return handle(req, (await ctx.params).path ?? []);
+}
+
+export async function PUT(req: NextRequest, ctx: Ctx) {
   return handle(req, (await ctx.params).path ?? []);
 }

@@ -37,6 +37,15 @@ export type Order = Schemas['Order'];
 export type OrderStatus = Schemas['OrderStatus'];
 export type StatusDetail = Schemas['StatusDetail'];
 
+/** What the order offers now (`order.actions`): `resolve` or `set_refund_address`. */
+export type OrderAction = Schemas['OrderAction'];
+/** POST /orders/{id}/resolve. */
+export type ResolveRequest = Schemas['ResolveRequest'];
+/** `continue` the swap or `refund` the deposit. */
+export type Resolution = ResolveRequest['resolution'];
+/** PUT /orders/{id}/refund-address. */
+export type RefundAddressRequest = Schemas['RefundAddressRequest'];
+
 export type ValidateAddressRequest = Schemas['ValidateAddressRequest'];
 export type AddressValidation = Schemas['AddressValidation'];
 

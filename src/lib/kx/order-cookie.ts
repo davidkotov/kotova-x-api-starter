@@ -4,10 +4,12 @@ import 'server-only';
 // signed with APP_SESSION_SECRET (HMAC-SHA256).
 //
 // GET /orders/{id} answers every order of your account, made with any of its
-// keys, addresses and transaction hashes included. The proxy holds that key,
-// so it opens an order only for the browser that created it: POST /orders adds
-// the new id to this cookie, and GET /api/kx/orders/{id} answers 404 for any id
-// that is not in it, without calling the API.
+// keys, addresses and transaction hashes included, and the order actions act
+// on any of them. The proxy holds that key, so it opens and acts on an order
+// only for the browser that created it: POST /orders adds the new id to this
+// cookie, and GET /api/kx/orders/{id}, POST /api/kx/orders/{id}/resolve and
+// PUT /api/kx/orders/{id}/refund-address answer 404 for any id that is not in
+// it, without calling the API.
 //
 // Value: "1~<expires, unix seconds>~<id>~<id>...", then "." and the signature
 // (base64url). Newest id first, at most MAX_IDS.

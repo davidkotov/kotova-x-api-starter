@@ -4,7 +4,7 @@
     "title": "Kotova X API",
     "version": "1.0.0",
     "summary": "Quotes, orders and the catalog of Kotova X.",
-    "description": "Quote and create crypto swaps at the sources Kotova X routes to — the parties that execute each swap — with the rates, ranking and terms of app.kotova.io.\n\n**Base URL** `https://api.kotova.io/x/v1`. JSON everywhere (UTF-8, snake_case), except the XML rates feed.\n\n**Authentication.** Every operation takes `Authorization: Bearer ktv_sk_…`, the secret of the API key you create on your Kotova account page — the catalog included. Keep it on your server. Only GET /health and the rates feed (GET /rates/variable.xml, /rates/fixed.xml) need no key and ignore one; send none, so the CDN can answer them.\n\n**Conventions.**\n- Amounts are decimal strings: no exponent, no trailing zeros, at most min(network decimals, 12) fractional digits. What the end user sends is rounded up, what they receive is rounded down.\n- Timestamps are ISO-8601 UTC with `Z`.\n- Identifiers: `currency` is the ticker (`BTC`), `network` the network code (`btc`, `trx`), a source its `slug`. Numeric ids are never exposed.\n- A single resource is the object itself; lists are `{data, has_more, next_cursor}` (catalog lists add `catalog_version` and `updated_at`).\n- Ignore response fields you do not know: fields are added without notice.\n- Unknown body fields and unknown or repeated query parameters are a 400 `invalid_request`, never silently ignored; so are empty query segments (`?&`) on keyless operations.\n- POST bodies need `Content-Type: application/json` (else 415) and at most 16 KB (else 413).\n- Every response carries `X-Request-Id`; quote it to support (api@kotova.io).\n- An unsupported method is a 405 `method_not_allowed` with `Allow`. HEAD works on GET /health and the rates feed only.\n\n**Rate limits.** Each account has a budget of weight units per 60-second window (default 250; higher limits on request). POST /orders weighs 50, the order actions (POST /orders/{id}/resolve, PUT /orders/{id}/refund-address) 10, every other keyed call 1 (`x-kotova-weight`); a refused call costs nothing, and a replay or an error before the source was contacted costs 1. Keyed responses carry `X-Kotova-Weight`, `RateLimit-Policy`, `RateLimit`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`; a 429 adds `Retry-After`. Quotes that ask a source live also count against max(30, limit/8) per minute: a cache miss, or a cached quote that still has to ask a source live (e.g. a source that prices per end user when `end_user_ip` is sent). Orders are capped per account: open unfunded orders at 20 × limit/250 and orders created in 24 hours at 100 × limit/250 (429 `order_cap_reached`). These figures are rounded down, and each cap is at least 1. Calls to GET /health that reach the server are limited to 120 per minute per IP; the rates feed has its own allowance of the same size.\n\n**Errors.** Every non-2xx answer is `{\"error\": {\"code\", \"message\", \"request_id\", \"details\"?, \"doc_url\"}}`. Branch on `code` — stable, with new codes added over time (fall back on the HTTP status) — never on `message`.\n\n**Warnings.** A 2xx body may carry `warnings[]`: non-fatal notes with an extensible `code`.\n\n**Attribution.** Quotes, orders and GET /sources carry the `provider` block (Kotova X) and the `source` block with the notice the end user must see before an order is created. A quote's `fallback_sources` carry their notices too: the order may be placed with one of them, so show them as well before the order — or send `retry_next_best_source: false` with the order. https://docs.kotova.io/x/api/display-requirements.\n\n**Browsers.** GET /health and the rates feed answer `Access-Control-Allow-Origin: *`. Every other operation answers CORS only to an allowlist (the Kotova docs console): call them from your server.\n\n**Versioning.** Additive changes — fields, operations, error and warning codes, values of extensible enums — ship at any time. Breaking changes, including a new value in a closed enum (order `status`, `rate_type`, `amount_type`), come only as /x/v2, announced at least 30 days ahead (Deprecation and Sunset headers, e-mail, changelog: https://docs.kotova.io/x/api/changelog).",
+    "description": "Quote and create crypto swaps at the sources Kotova X routes to — the parties that execute each swap — with the rates, ranking and terms of app.kotova.io.\n\n**Base URL** `https://api.kotova.io/x/v1`. JSON everywhere (UTF-8, snake_case), except the XML rates feed.\n\n**Authentication.** Every operation takes `Authorization: Bearer ktv_sk_…`, the secret of the API key you create on your Kotova account page — the catalog included. Keep it on your server. Only GET /health and the rates feed (GET /rates/variable.xml, /rates/fixed.xml) need no key and ignore one; send none, so the CDN can answer them.\n\n**Conventions.**\n- Amounts are decimal strings: no exponent, no trailing zeros, at most min(network decimals, 12) fractional digits. What the end user sends is rounded up, what they receive is rounded down.\n- Timestamps are ISO-8601 UTC with `Z`.\n- Identifiers: `currency` is the ticker (`BTC`), `network` the network code (`btc`, `trx`), a source its `slug`. Numeric ids are never exposed.\n- A single resource is the object itself; lists are `{data, has_more, next_cursor}` (catalog lists add `catalog_version` and `updated_at`).\n- Ignore response fields you do not know: fields are added without notice.\n- Unknown body fields and unknown or repeated query parameters are a 400 `invalid_request`, never silently ignored; so are empty query segments (`?&`) on keyless operations.\n- POST bodies need `Content-Type: application/json` (else 415) and at most 16 KB (else 413).\n- Every response carries `X-Request-Id`; quote it to support (api@kotova.io).\n- An unsupported method is a 405 `method_not_allowed` with `Allow`. HEAD works on GET /health and the rates feed only.\n\n**Rate limits.** Each account has a budget of weight units per 60-second window (default 250; higher limits on request). POST /orders weighs 50, the order actions (POST /orders/{id}/resolve, PUT /orders/{id}/refund-address) 10, every other keyed call 1 (`x-kotova-weight`); a refused call costs nothing, and a replay or an error before the source was contacted costs 1. Keyed responses carry `X-Kotova-Weight`, `RateLimit-Policy`, `RateLimit`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`; a 429 adds `Retry-After`. Quotes that ask a source live also count against max(30, limit/8) per minute: a cache miss, or a cached quote that still has to ask a source live (e.g. a source that prices per end user when `end_user_ip` is sent). Two sources also cap the quotes one account may ask them live per minute (a sliding window): SideShift 6 and FF.io 15. All accounts together share one API quota per source as well, and each source's overall quota counts too. A source past such a cap is skipped for the moment (warning `sources_temporarily_skipped`); when that is the only reason no source could quote, POST /quote is a 503 `sources_unavailable`, usually with `details.reason: upstream_budget`, and `Retry-After` is then an estimate of the seconds (1-120) until the first of `details.sources` takes a quote again. A retry can still be refused when other quotes use the cap meanwhile (your account's quotes for other users, or other accounts' quotes on the shared quota); that answer carries the remaining wait. Orders are capped per account: open unfunded orders at 20 × limit/250 and orders created in 24 hours at 100 × limit/250 (429 `order_cap_reached`). These figures are rounded down, and each cap is at least 1. Calls to GET /health that reach the server are limited to 120 per minute per IP; the rates feed has its own allowance of the same size.\n\n**Errors.** Every non-2xx answer is `{\"error\": {\"code\", \"message\", \"request_id\", \"details\"?, \"doc_url\"}}`. Branch on `code` — stable, with new codes added over time (fall back on the HTTP status) — never on `message`.\n\n**Warnings.** A 2xx body may carry `warnings[]`: non-fatal notes with an extensible `code`.\n\n**Attribution.** Quotes, orders and GET /sources carry the `provider` block (Kotova X) and the `source` block with the notice the end user must see before an order is created. A quote's `fallback_sources` carry their notices too: the order may be placed with one of them, so show them as well before the order — or send `retry_next_best_source: false` with the order. https://docs.kotova.io/x/api/display-requirements.\n\n**Browsers.** GET /health and the rates feed answer `Access-Control-Allow-Origin: *`. Every other operation answers CORS only to an allowlist (the Kotova docs console): call them from your server.\n\n**Versioning.** Additive changes — fields, operations, error and warning codes, values of extensible enums — ship at any time. Breaking changes, including a new value in a closed enum (order `status`, `rate_type`, `amount_type`), come only as /x/v2, announced at least 30 days ahead (Deprecation and Sunset headers, e-mail, changelog: https://docs.kotova.io/x/api/changelog).",
     "termsOfService": "https://kotova.io/terms/api",
     "contact": {
       "name": "Kotova X API support",
@@ -1168,7 +1168,7 @@
         ],
         "summary": "Get a quote",
         "x-kotova-weight": 1,
-        "description": "The best source for a pair, amount and rate type under your filters — the same engine and ranking as app.kotova.io (`amount_type: from`: the largest `to.amount`; `to`: the smallest `from.amount`; ties by display order, then name). The answer carries a single-use `quote_id` for POST /orders: an order from it is placed at the quoted source or, unless the order sends `retry_next_best_source: false`, at the first of its `fallback_sources` that can; the end user must see their notices first.\n\nA quote pins its sources and the pair; it does not lock a rate. The order's own amounts are canonical. Quotes are served from a shared cache for up to 30 s (fixed) or 60 s (variable) (`X-Kotova-Quote-Cache: hit`); quotes that ask the sources count against the fan-out allowance (429 `details.reason: fanout`).\n\nWithout a quote: 422 `amount_below_min` / `amount_above_max` with the bounds, 503 `sources_unavailable` when sources could not be reached (retry after 10 s), 422 `pair_unavailable`, or 422 `no_source_available` with the filter reasons.\n\n**Lightning.** To pay out to Lightning (`to.network: lightning`), quote the invoice's exact amount: `amount_type: to` and `rate_type: fixed` (else 400 `invalid_request`, reason `lightning_requires_amount_type_to` / `lightning_requires_fixed`). Only a source that creates for an exact receive amount serves it (today FF.io). The order's `to_address` is then the invoice.",
+        "description": "The best source for a pair, amount and rate type under your filters — the same engine and ranking as app.kotova.io (`amount_type: from`: the largest `to.amount`; `to`: the smallest `from.amount`; ties by display order, then name). The answer carries a single-use `quote_id` for POST /orders: an order from it is placed at the quoted source or, unless the order sends `retry_next_best_source: false`, at the first of its `fallback_sources` that can; the end user must see their notices first.\n\nA quote pins its sources and the pair; it does not lock a rate. The order's own amounts are canonical. Quotes are served from a shared cache for up to 30 s (fixed) or 60 s (variable) (`X-Kotova-Quote-Cache: hit`); quotes that ask the sources count against the fan-out allowance (429 `details.reason: fanout`).\n\nWithout a quote: 422 `amount_below_min` / `amount_above_max` with the bounds, 503 `sources_unavailable` when sources could not be asked right now (retry after `Retry-After`: 10 s, or with `details.reason: upstream_budget` an estimate of the seconds until the first of `details.sources` takes a quote again), 422 `pair_unavailable`, or 422 `no_source_available` with the filter reasons.\n\n**Lightning.** To pay out to Lightning (`to.network: lightning`), quote the invoice's exact amount: `amount_type: to` and `rate_type: fixed` (else 400 `invalid_request`, reason `lightning_requires_amount_type_to` / `lightning_requires_fixed`). Only a source that creates for an exact receive amount serves it (today FF.io). The order's `to_address` is then the invoice.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1786,7 +1786,7 @@
             "$ref": "#/components/responses/InternalError"
           },
           "503": {
-            "description": "`sources_unavailable`: no source could be reached (retry after `Retry-After`); `service_unavailable`: the API is unavailable.",
+            "description": "`sources_unavailable`: no source could be asked right now; retry after `Retry-After`. That is 10 s, unless `details.reason` is `upstream_budget`: a quote cap of `details.sources` is used up for the moment — your account's per-source cap (SideShift 6, FF.io 15 live quotes per minute), the API quota all accounts share, or the source's overall quota — and `Retry-After` is an estimate of the seconds (1-120) until the first of them takes a quote again. A retry can still be refused when other quotes use the cap meanwhile (your account's quotes for other users, or other accounts' quotes on the shared quota); the new answer carries the remaining wait. Caps are usually reported this way, but a `sources_unavailable` without `reason` can still be one. `service_unavailable`: the API is unavailable.",
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/X-Request-Id"
@@ -1827,6 +1827,23 @@
                         "request_id": "req_8fK2mQ9xLp3vTz7nWc1bYd4h",
                         "details": {
                           "retry_after_seconds": 10
+                        },
+                        "doc_url": "https://docs.kotova.io/x/api/errors#sources_unavailable"
+                      }
+                    }
+                  },
+                  "upstream_budget": {
+                    "value": {
+                      "error": {
+                        "code": "sources_unavailable",
+                        "message": "This account's quote share for SideShift is used up for the moment. Retry after the number of seconds in Retry-After.",
+                        "request_id": "req_8fK2mQ9xLp3vTz7nWc1bYd4h",
+                        "details": {
+                          "retry_after_seconds": 23,
+                          "reason": "upstream_budget",
+                          "sources": [
+                            "sideshift"
+                          ]
                         },
                         "doc_url": "https://docs.kotova.io/x/api/errors#sources_unavailable"
                       }
@@ -3111,7 +3128,16 @@
                       "quote_id": "q_5mJc2Vq9XkT3nR8bYw1LdP",
                       "partner_order_id": "shop-order-1042",
                       "notification_email": null,
-                      "actions": [],
+                      "actions": [
+                        {
+                          "type": "resolve",
+                          "resolutions": [
+                            "refund"
+                          ],
+                          "refund_address": "on_file",
+                          "available_until": "2026-11-10T11:40:00Z"
+                        }
+                      ],
                       "provider": {
                         "name": "Kotova X",
                         "icon": {
@@ -3450,98 +3476,8 @@
                   "$ref": "#/components/schemas/Order"
                 },
                 "examples": {
-                  "completed": {
-                    "summary": "Completed",
-                    "value": {
-                      "id": "X-7KQ2ZD",
-                      "status": "completed",
-                      "is_final": true,
-                      "status_detail": null,
-                      "rate_type": "variable",
-                      "created_at": "2026-11-10T10:15:39Z",
-                      "updated_at": "2026-11-10T10:41:12Z",
-                      "expires_at": "2026-11-10T11:15:39Z",
-                      "completed_at": "2026-11-10T10:41:12Z",
-                      "from": {
-                        "currency": "BTC",
-                        "network": "btc",
-                        "amount": "0.05",
-                        "amount_received": "0.05"
-                      },
-                      "to": {
-                        "currency": "USDT",
-                        "network": "trx",
-                        "amount": "3389.8",
-                        "amount_sent": "3390.15",
-                        "address": "TXk8rQ7cKz3qWv5m2NbP9yLh4Gd6Sa1EjF",
-                        "memo": null
-                      },
-                      "deposit": {
-                        "address": "bc1q9h7garjv2gx0s4kd3mzt6v8wcl5ul3xzq0p2ne",
-                        "memo": null,
-                        "memo_label": null,
-                        "amount": "0.05"
-                      },
-                      "refund": {
-                        "address": "REPLACE_WITH_YOUR_BTC_REFUND_ADDRESS",
-                        "memo": null,
-                        "forwarded": true
-                      },
-                      "transactions": {
-                        "deposit": {
-                          "hash": "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
-                          "explorer_url": "https://mempool.space/tx/4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
-                          "confirmations": 3,
-                          "required_confirmations": 2
-                        },
-                        "payout": {
-                          "hash": "c3a2d6e9b1f04e5a8d7c6b5a49382716f5e4d3c2b1a09f8e7d6c5b4a39281706",
-                          "explorer_url": "https://tronscan.org/#/transaction/c3a2d6e9b1f04e5a8d7c6b5a49382716f5e4d3c2b1a09f8e7d6c5b4a39281706",
-                          "confirmations": null
-                        },
-                        "refund": null
-                      },
-                      "order_url": "https://app.kotova.io/x/X-7KQ2ZD",
-                      "estimated_duration_seconds": 1500,
-                      "quote_id": "q_5mJc2Vq9XkT3nR8bYw1LdP",
-                      "partner_order_id": "shop-order-1042",
-                      "notification_email": null,
-                      "actions": [],
-                      "provider": {
-                        "name": "Kotova X",
-                        "icon": {
-                          "url": "https://cdn.kotova.io/images/brand/kotova-x/icon.svg",
-                          "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon.svg"
-                        },
-                        "icon_png": {
-                          "url": "https://cdn.kotova.io/images/brand/kotova-x/icon-256.png",
-                          "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon-256.png"
-                        },
-                        "website_url": "https://app.kotova.io"
-                      },
-                      "source": {
-                        "slug": "sideshift",
-                        "name": "SideShift",
-                        "kind": "centralized",
-                        "icon": {
-                          "url": "https://cdn.kotova.io/images/counterparties/cp_icon_sideshift.svg",
-                          "fallback_url": "https://assets.kotova.io/images/counterparties/cp_icon_sideshift.svg"
-                        },
-                        "terms_url": "https://sideshift.ai/legal",
-                        "notice": {
-                          "text": "The exchange service is provided by SideShift. Creating an order confirms your agreement with the SideShift rules.",
-                          "link_text": "SideShift rules",
-                          "link_url": "https://sideshift.ai/legal",
-                          "lang": "en"
-                        },
-                        "order_id": "7f3c1e9a2b5d4c8e",
-                        "tracking_url": "https://sideshift.ai/orders/7f3c1e9a2b5d4c8e"
-                      },
-                      "warnings": []
-                    }
-                  },
-                  "action_required": {
-                    "summary": "Action required: amount mismatch",
+                  "refund_chosen": {
+                    "summary": "Action required: refund chosen",
                     "value": {
                       "id": "X-7KQ2ZD",
                       "status": "action_required",
@@ -3551,11 +3487,11 @@
                         "since": "2026-11-10T10:40:00Z",
                         "auto_resolution": "refund",
                         "auto_resolution_at": "2026-11-10T11:40:00Z",
-                        "resolve_url": "https://app.kotova.io/x/X-7KQ2ZD"
+                        "resolve_url": null
                       },
                       "rate_type": "variable",
                       "created_at": "2026-11-10T10:15:39Z",
-                      "updated_at": "2026-11-10T10:40:00Z",
+                      "updated_at": "2026-11-10T10:52:00Z",
                       "expires_at": "2026-11-10T11:15:39Z",
                       "completed_at": null,
                       "from": {
@@ -3590,93 +3526,6 @@
                           "confirmations": 4,
                           "required_confirmations": 2
                         },
-                        "payout": null,
-                        "refund": null
-                      },
-                      "order_url": "https://app.kotova.io/x/X-7KQ2ZD",
-                      "estimated_duration_seconds": 1500,
-                      "quote_id": "q_5mJc2Vq9XkT3nR8bYw1LdP",
-                      "partner_order_id": "shop-order-1042",
-                      "notification_email": null,
-                      "actions": [],
-                      "provider": {
-                        "name": "Kotova X",
-                        "icon": {
-                          "url": "https://cdn.kotova.io/images/brand/kotova-x/icon.svg",
-                          "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon.svg"
-                        },
-                        "icon_png": {
-                          "url": "https://cdn.kotova.io/images/brand/kotova-x/icon-256.png",
-                          "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon-256.png"
-                        },
-                        "website_url": "https://app.kotova.io"
-                      },
-                      "source": {
-                        "slug": "sideshift",
-                        "name": "SideShift",
-                        "kind": "centralized",
-                        "icon": {
-                          "url": "https://cdn.kotova.io/images/counterparties/cp_icon_sideshift.svg",
-                          "fallback_url": "https://assets.kotova.io/images/counterparties/cp_icon_sideshift.svg"
-                        },
-                        "terms_url": "https://sideshift.ai/legal",
-                        "notice": {
-                          "text": "The exchange service is provided by SideShift. Creating an order confirms your agreement with the SideShift rules.",
-                          "link_text": "SideShift rules",
-                          "link_url": "https://sideshift.ai/legal",
-                          "lang": "en"
-                        },
-                        "order_id": "7f3c1e9a2b5d4c8e",
-                        "tracking_url": "https://sideshift.ai/orders/7f3c1e9a2b5d4c8e"
-                      },
-                      "warnings": []
-                    }
-                  },
-                  "payout_on_hold": {
-                    "summary": "Action required: payout on hold",
-                    "value": {
-                      "id": "X-7KQ2ZD",
-                      "status": "action_required",
-                      "is_final": false,
-                      "status_detail": {
-                        "reason": "payout_on_hold",
-                        "since": "2026-11-10T10:38:20Z",
-                        "auto_resolution": null,
-                        "auto_resolution_at": null,
-                        "resolve_url": null
-                      },
-                      "rate_type": "variable",
-                      "created_at": "2026-11-10T10:15:39Z",
-                      "updated_at": "2026-11-10T10:15:39Z",
-                      "expires_at": "2026-11-10T11:15:39Z",
-                      "completed_at": null,
-                      "from": {
-                        "currency": "BTC",
-                        "network": "btc",
-                        "amount": "0.05",
-                        "amount_received": null
-                      },
-                      "to": {
-                        "currency": "USDT",
-                        "network": "trx",
-                        "amount": "3389.8",
-                        "amount_sent": null,
-                        "address": "TXk8rQ7cKz3qWv5m2NbP9yLh4Gd6Sa1EjF",
-                        "memo": null
-                      },
-                      "deposit": {
-                        "address": "bc1q9h7garjv2gx0s4kd3mzt6v8wcl5ul3xzq0p2ne",
-                        "memo": null,
-                        "memo_label": null,
-                        "amount": "0.05"
-                      },
-                      "refund": {
-                        "address": "REPLACE_WITH_YOUR_BTC_REFUND_ADDRESS",
-                        "memo": null,
-                        "forwarded": true
-                      },
-                      "transactions": {
-                        "deposit": null,
                         "payout": null,
                         "refund": null
                       },
@@ -4089,18 +3938,24 @@
                   "$ref": "#/components/schemas/Order"
                 },
                 "examples": {
-                  "completed": {
-                    "summary": "Completed",
+                  "refund_address_recorded": {
+                    "summary": "Action required: source review, refund address recorded",
                     "value": {
                       "id": "X-7KQ2ZD",
-                      "status": "completed",
-                      "is_final": true,
-                      "status_detail": null,
+                      "status": "action_required",
+                      "is_final": false,
+                      "status_detail": {
+                        "reason": "source_review",
+                        "since": "2026-11-10T10:40:00Z",
+                        "auto_resolution": null,
+                        "auto_resolution_at": null,
+                        "resolve_url": null
+                      },
                       "rate_type": "variable",
                       "created_at": "2026-11-10T10:15:39Z",
-                      "updated_at": "2026-11-10T10:41:12Z",
+                      "updated_at": "2026-11-10T10:52:00Z",
                       "expires_at": "2026-11-10T11:15:39Z",
-                      "completed_at": "2026-11-10T10:41:12Z",
+                      "completed_at": null,
                       "from": {
                         "currency": "BTC",
                         "network": "btc",
@@ -4111,102 +3966,6 @@
                         "currency": "USDT",
                         "network": "trx",
                         "amount": "3389.8",
-                        "amount_sent": "3390.15",
-                        "address": "TXk8rQ7cKz3qWv5m2NbP9yLh4Gd6Sa1EjF",
-                        "memo": null
-                      },
-                      "deposit": {
-                        "address": "bc1q9h7garjv2gx0s4kd3mzt6v8wcl5ul3xzq0p2ne",
-                        "memo": null,
-                        "memo_label": null,
-                        "amount": "0.05"
-                      },
-                      "refund": {
-                        "address": "REPLACE_WITH_YOUR_BTC_REFUND_ADDRESS",
-                        "memo": null,
-                        "forwarded": true
-                      },
-                      "transactions": {
-                        "deposit": {
-                          "hash": "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
-                          "explorer_url": "https://mempool.space/tx/4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
-                          "confirmations": 3,
-                          "required_confirmations": 2
-                        },
-                        "payout": {
-                          "hash": "c3a2d6e9b1f04e5a8d7c6b5a49382716f5e4d3c2b1a09f8e7d6c5b4a39281706",
-                          "explorer_url": "https://tronscan.org/#/transaction/c3a2d6e9b1f04e5a8d7c6b5a49382716f5e4d3c2b1a09f8e7d6c5b4a39281706",
-                          "confirmations": null
-                        },
-                        "refund": null
-                      },
-                      "order_url": "https://app.kotova.io/x/X-7KQ2ZD",
-                      "estimated_duration_seconds": 1500,
-                      "quote_id": "q_5mJc2Vq9XkT3nR8bYw1LdP",
-                      "partner_order_id": "shop-order-1042",
-                      "notification_email": null,
-                      "actions": [],
-                      "provider": {
-                        "name": "Kotova X",
-                        "icon": {
-                          "url": "https://cdn.kotova.io/images/brand/kotova-x/icon.svg",
-                          "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon.svg"
-                        },
-                        "icon_png": {
-                          "url": "https://cdn.kotova.io/images/brand/kotova-x/icon-256.png",
-                          "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon-256.png"
-                        },
-                        "website_url": "https://app.kotova.io"
-                      },
-                      "source": {
-                        "slug": "sideshift",
-                        "name": "SideShift",
-                        "kind": "centralized",
-                        "icon": {
-                          "url": "https://cdn.kotova.io/images/counterparties/cp_icon_sideshift.svg",
-                          "fallback_url": "https://assets.kotova.io/images/counterparties/cp_icon_sideshift.svg"
-                        },
-                        "terms_url": "https://sideshift.ai/legal",
-                        "notice": {
-                          "text": "The exchange service is provided by SideShift. Creating an order confirms your agreement with the SideShift rules.",
-                          "link_text": "SideShift rules",
-                          "link_url": "https://sideshift.ai/legal",
-                          "lang": "en"
-                        },
-                        "order_id": "7f3c1e9a2b5d4c8e",
-                        "tracking_url": "https://sideshift.ai/orders/7f3c1e9a2b5d4c8e"
-                      },
-                      "warnings": []
-                    }
-                  },
-                  "action_required": {
-                    "summary": "Action required: amount mismatch",
-                    "value": {
-                      "id": "X-7KQ2ZD",
-                      "status": "action_required",
-                      "is_final": false,
-                      "status_detail": {
-                        "reason": "amount_mismatch",
-                        "since": "2026-11-10T10:40:00Z",
-                        "auto_resolution": "refund",
-                        "auto_resolution_at": "2026-11-10T11:40:00Z",
-                        "resolve_url": "https://app.kotova.io/x/X-7KQ2ZD"
-                      },
-                      "rate_type": "variable",
-                      "created_at": "2026-11-10T10:15:39Z",
-                      "updated_at": "2026-11-10T10:40:00Z",
-                      "expires_at": "2026-11-10T11:15:39Z",
-                      "completed_at": null,
-                      "from": {
-                        "currency": "BTC",
-                        "network": "btc",
-                        "amount": "0.05",
-                        "amount_received": "0.0312"
-                      },
-                      "to": {
-                        "currency": "USDT",
-                        "network": "trx",
-                        "amount": "3389.8",
                         "amount_sent": null,
                         "address": "TXk8rQ7cKz3qWv5m2NbP9yLh4Gd6Sa1EjF",
                         "memo": null
@@ -4220,7 +3979,7 @@
                       "refund": {
                         "address": "REPLACE_WITH_YOUR_BTC_REFUND_ADDRESS",
                         "memo": null,
-                        "forwarded": true
+                        "forwarded": false
                       },
                       "transactions": {
                         "deposit": {
@@ -4229,93 +3988,6 @@
                           "confirmations": 4,
                           "required_confirmations": 2
                         },
-                        "payout": null,
-                        "refund": null
-                      },
-                      "order_url": "https://app.kotova.io/x/X-7KQ2ZD",
-                      "estimated_duration_seconds": 1500,
-                      "quote_id": "q_5mJc2Vq9XkT3nR8bYw1LdP",
-                      "partner_order_id": "shop-order-1042",
-                      "notification_email": null,
-                      "actions": [],
-                      "provider": {
-                        "name": "Kotova X",
-                        "icon": {
-                          "url": "https://cdn.kotova.io/images/brand/kotova-x/icon.svg",
-                          "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon.svg"
-                        },
-                        "icon_png": {
-                          "url": "https://cdn.kotova.io/images/brand/kotova-x/icon-256.png",
-                          "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon-256.png"
-                        },
-                        "website_url": "https://app.kotova.io"
-                      },
-                      "source": {
-                        "slug": "sideshift",
-                        "name": "SideShift",
-                        "kind": "centralized",
-                        "icon": {
-                          "url": "https://cdn.kotova.io/images/counterparties/cp_icon_sideshift.svg",
-                          "fallback_url": "https://assets.kotova.io/images/counterparties/cp_icon_sideshift.svg"
-                        },
-                        "terms_url": "https://sideshift.ai/legal",
-                        "notice": {
-                          "text": "The exchange service is provided by SideShift. Creating an order confirms your agreement with the SideShift rules.",
-                          "link_text": "SideShift rules",
-                          "link_url": "https://sideshift.ai/legal",
-                          "lang": "en"
-                        },
-                        "order_id": "7f3c1e9a2b5d4c8e",
-                        "tracking_url": "https://sideshift.ai/orders/7f3c1e9a2b5d4c8e"
-                      },
-                      "warnings": []
-                    }
-                  },
-                  "payout_on_hold": {
-                    "summary": "Action required: payout on hold",
-                    "value": {
-                      "id": "X-7KQ2ZD",
-                      "status": "action_required",
-                      "is_final": false,
-                      "status_detail": {
-                        "reason": "payout_on_hold",
-                        "since": "2026-11-10T10:38:20Z",
-                        "auto_resolution": null,
-                        "auto_resolution_at": null,
-                        "resolve_url": null
-                      },
-                      "rate_type": "variable",
-                      "created_at": "2026-11-10T10:15:39Z",
-                      "updated_at": "2026-11-10T10:15:39Z",
-                      "expires_at": "2026-11-10T11:15:39Z",
-                      "completed_at": null,
-                      "from": {
-                        "currency": "BTC",
-                        "network": "btc",
-                        "amount": "0.05",
-                        "amount_received": null
-                      },
-                      "to": {
-                        "currency": "USDT",
-                        "network": "trx",
-                        "amount": "3389.8",
-                        "amount_sent": null,
-                        "address": "TXk8rQ7cKz3qWv5m2NbP9yLh4Gd6Sa1EjF",
-                        "memo": null
-                      },
-                      "deposit": {
-                        "address": "bc1q9h7garjv2gx0s4kd3mzt6v8wcl5ul3xzq0p2ne",
-                        "memo": null,
-                        "memo_label": null,
-                        "amount": "0.05"
-                      },
-                      "refund": {
-                        "address": "REPLACE_WITH_YOUR_BTC_REFUND_ADDRESS",
-                        "memo": null,
-                        "forwarded": true
-                      },
-                      "transactions": {
-                        "deposit": null,
                         "payout": null,
                         "refund": null
                       },
@@ -4877,7 +4549,16 @@
                       "quote_id": "q_5mJc2Vq9XkT3nR8bYw1LdP",
                       "partner_order_id": "shop-order-1042",
                       "notification_email": null,
-                      "actions": [],
+                      "actions": [
+                        {
+                          "type": "resolve",
+                          "resolutions": [
+                            "refund"
+                          ],
+                          "refund_address": "on_file",
+                          "available_until": "2026-11-10T11:40:00Z"
+                        }
+                      ],
                       "provider": {
                         "name": "Kotova X",
                         "icon": {
@@ -5582,7 +5263,7 @@
           "details": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Machine-readable specifics, when the code has any:\n\n- `invalid_request`: `field` (dot path, e.g. `from.currency`, or a header / parameter name) and `reason` — one of `required`, `invalid_type`, `invalid_format`, `invalid_value` (with `allowed`), `unknown_field`, `unknown_parameter`, `duplicate_parameter`, `too_long`, `too_many`, `too_many_decimals` (with `max_fraction_digits`), `too_many_integer_digits`, `not_positive`, `not_public_unicast`, `from_or_to_required`, `not_allowed_with_quote_id`, `not_allowed_with_continue`, `lightning_requires_amount_type_to`, `lightning_requires_fixed`, `requires_refund_address`, `invalid_json`, `invalid_encoding`.\n- `rate_limited`: `limit`, `remaining`, `reset_seconds`, and `weight` (the account budget) — or `reason`: `fanout` (quotes that ask a source live), `ip` (keyless calls per IP) or `auth_failures` (failed authentications per IP).\n- `order_cap_reached`: `cap` (`open_unfunded` | `created_24h`), `limit`, `current`.\n- `unknown_currency`, `currency_unavailable`: `side` (`from` | `to`; absent on /addresses/validate), `currency`, `network`. `same_currency`: `currency`, `network`. `pair_unavailable`: `from`, `to`.\n- `no_source_available`: `reasons` [{`reason`, `sources`}] with `reason` one of `excluded_by_request`, `freeze_protection`, `rate_type_unsupported`, `end_user_ip_required`, `refund_address_required`, `create_budget_exhausted` (extensible).\n- `amount_below_min`, `amount_above_max`: `min_from_amount`, `max_from_amount` (null = no maximum), `currency`, `network` — always in from-units.\n- `sources_unavailable`: `retry_after_seconds`.\n- `quote_not_found`, `quote_expired` (+ `expires_at`), `quote_already_used` (+ `order_id`, null while unknown): `quote_id`.\n- `order_not_found`, `order_archived`: `id`.\n- `action_not_available`: `id`, `actions` (what the order offers now), `resolution` when one was asked for, `reason: in_progress` while another action on the order runs. `refund_address_locked`: `id`, `field`. `source_not_ready`: `id`, `source`, `source_message`.\n- `min_receive_not_met`: `min_receive_amount`, `to_amount` (the best quoted amount, or the created one), `source`, `phase` (`before_create`: nothing was created; `after_create`: the order was created below the minimum, archived and never handed out).\n- `invalid_lightning_invoice`: `field` (`to_address`), `reason` (`not_an_invoice`, `no_amount`, `amount_mismatch` with `invoice_amount` and `quoted_amount`, `expired`, `expires_too_soon` with `expires_at`).\n- `invalid_address`: `field` (`to_address` | `refund_address`; with `rejected_by_source` also `to_memo` | `refund_memo`), `reason` (`format` | `rejected_by_source`), and `network` or `source`. When the source did not say which field it refused, `field` is the best guess and `fields` lists every candidate (e.g. [`to_address`, `refund_address`]): check them all. `memo_not_supported`: `field`, `network`. `refund_address_required`: `field`, `network`, `source`.\n- `source_error`: `source`, `retryable` (true: nothing was created — re-quote and retry; false: do not retry blindly) and, when the outcome is unknown, `reason`: `outcome_unknown` (the source may hold the order) or `idempotency_outcome_unknown` (an earlier request with this Idempotency-Key had that outcome, or contacted a source and never finished; `source` is absent).\n- `idempotency_conflict`: `header` (`Idempotency-Key`).\n- `source_unavailable`: `source`, `reason` (`disabled` | `paused` | `busy` | `rate_limited`), `requote: true`.\n- POST /orders with `retry_next_best_source` (default): a `source_error` or `source_unavailable` from its create attempts — and an `invalid_address` or `internal_error` from one of the quote's `fallback_sources` — also carries `sources_tried` [{`source`, `reason`}]: every source of the quote the order was tried at, in order (the quote's source first, then its `fallback_sources`). The `idempotency_outcome_unknown` answer (a replay of a blocked Idempotency-Key) does not. `reason`: `disabled`, `paused`, `busy` (not available, not asked); `rejected`, `unavailable`, `rate_limited` (asked, nothing was created); `invalid_address` (asked: it refused the address, which is sent to no other source — the last entry); `internal` (asked: our side failed and nothing was created — the last entry); `outcome_unknown` (asked, the order may exist there — always the last entry); `refund_address_required` (skipped: no `refund_address` sent); `deadline` (skipped: the request had run too long to ask another source, or its create could not have finished in time); `min_receive_not_met` (skipped: its quoted amount is below `min_receive_amount` — or, as the last entry, the order it created fell short and was archived). The other fields describe the last source asked; when none was asked (503 `source_unavailable`), the quote's source.\n- `service_unavailable`: `reason` — `disabled` (the API is not enabled), `maintenance`, `catalog_missing` or `storage_unavailable` (extensible: new reasons may be added). Retry after the seconds in `Retry-After` when it is sent.\n- `method_not_allowed`: `allowed`. `payload_too_large`: `max_bytes`. `internal_error`: `order_id` when an order was created but could not be read back."
+            "description": "Machine-readable specifics, when the code has any:\n\n- `invalid_request`: `field` (dot path, e.g. `from.currency`, or a header / parameter name) and `reason` — one of `required`, `invalid_type`, `invalid_format`, `invalid_value` (with `allowed`), `unknown_field`, `unknown_parameter`, `duplicate_parameter`, `too_long`, `too_many`, `too_many_decimals` (with `max_fraction_digits`), `too_many_integer_digits`, `not_positive`, `not_public_unicast`, `from_or_to_required`, `not_allowed_with_quote_id`, `not_allowed_with_continue`, `lightning_requires_amount_type_to`, `lightning_requires_fixed`, `requires_refund_address`, `invalid_json`, `invalid_encoding`.\n- `rate_limited`: `limit`, `remaining`, `reset_seconds`, and `weight` (the account budget) — or `reason`: `fanout` (quotes that ask a source live), `ip` (keyless calls per IP) or `auth_failures` (failed authentications per IP).\n- `order_cap_reached`: `cap` (`open_unfunded` | `created_24h`), `limit`, `current`.\n- `unknown_currency`, `currency_unavailable`: `side` (`from` | `to`; absent on /addresses/validate), `currency`, `network`. `same_currency`: `currency`, `network`. `pair_unavailable`: `from`, `to`.\n- `no_source_available`: `reasons` [{`reason`, `sources`}] with `reason` one of `excluded_by_request`, `freeze_protection`, `rate_type_unsupported`, `end_user_ip_required`, `refund_address_required`, `create_budget_exhausted` (extensible).\n- `amount_below_min`, `amount_above_max`: `min_from_amount`, `max_from_amount` (null = no maximum), `currency`, `network` — always in from-units.\n- `sources_unavailable`: `retry_after_seconds` (as in `Retry-After`). When quote caps were all that kept the sources out — your account's per-source cap (SideShift 6, FF.io 15 live quotes per minute), the API quota all accounts share, or the source's overall quota — usually also `reason: upstream_budget` and `sources` (their slugs): `Retry-After` is then an estimate of the seconds (1-120) until the first of them takes a quote again. A retry can still be refused when other quotes use the cap meanwhile (your account's quotes for other users, or other accounts' quotes on the shared quota); the new answer carries the remaining wait. `reason` is extensible; without it (which can still be a cap), retry after 10 s.\n- `quote_not_found`, `quote_expired` (+ `expires_at`), `quote_already_used` (+ `order_id`, null while unknown): `quote_id`.\n- `order_not_found`, `order_archived`: `id`.\n- `action_not_available`: `id`, `actions` (what the order offers now), `resolution` when one was asked for, `reason: in_progress` while another action on the order runs. `refund_address_locked`: `id`, `field`. `source_not_ready`: `id`, `source`, `source_message`.\n- `min_receive_not_met`: `min_receive_amount`, `to_amount` (the best quoted amount, or the created one), `source`, `phase` (`before_create`: nothing was created; `after_create`: the order was created below the minimum, archived and never handed out).\n- `invalid_lightning_invoice`: `field` (`to_address`), `reason` (`not_an_invoice`, `no_amount`, `amount_mismatch` with `invoice_amount` and `quoted_amount`, `expired`, `expires_too_soon` with `expires_at`).\n- `invalid_address`: `field` (`to_address` | `refund_address`; with `rejected_by_source` also `to_memo` | `refund_memo`), `reason` (`format` | `rejected_by_source`), and `network` or `source`. When the source did not say which field it refused, `field` is the best guess and `fields` lists every candidate (e.g. [`to_address`, `refund_address`]): check them all. `memo_not_supported`: `field`, `network`. `refund_address_required`: `field`, `network`, `source`.\n- `source_error`: `source`, `retryable` (true: nothing was created — re-quote and retry; false: do not retry blindly) and, when the outcome is unknown, `reason`: `outcome_unknown` (the source may hold the order) or `idempotency_outcome_unknown` (an earlier request with this Idempotency-Key had that outcome, or contacted a source and never finished; `source` is absent).\n- `idempotency_conflict`: `header` (`Idempotency-Key`).\n- `source_unavailable`: `source`, `reason` (`disabled` | `paused` | `busy` | `rate_limited`), `requote: true`.\n- POST /orders with `retry_next_best_source` (default): a `source_error` or `source_unavailable` from its create attempts — and an `invalid_address` or `internal_error` from one of the quote's `fallback_sources` — also carries `sources_tried` [{`source`, `reason`}]: every source of the quote the order was tried at, in order (the quote's source first, then its `fallback_sources`). The `idempotency_outcome_unknown` answer (a replay of a blocked Idempotency-Key) does not. `reason`: `disabled`, `paused`, `busy` (not available, not asked); `rejected`, `unavailable`, `rate_limited` (asked, nothing was created); `invalid_address` (asked: it refused the address, which is sent to no other source — the last entry); `internal` (asked: our side failed and nothing was created — the last entry); `outcome_unknown` (asked, the order may exist there — always the last entry); `refund_address_required` (skipped: no `refund_address` sent); `deadline` (skipped: the request had run too long to ask another source, or its create could not have finished in time); `min_receive_not_met` (skipped: its quoted amount is below `min_receive_amount` — or, as the last entry, the order it created fell short and was archived). The other fields describe the last source asked; when none was asked (503 `source_unavailable`), the quote's source.\n- `service_unavailable`: `reason` — `disabled` (the API is not enabled), `maintenance`, `catalog_missing` or `storage_unavailable` (extensible: new reasons may be added). Retry after the seconds in `Retry-After` when it is sent.\n- `method_not_allowed`: `allowed`. `payload_too_large`: `max_bytes`. `internal_error`: `order_id` when an order was created but could not be read back."
           },
           "doc_url": {
             "type": "string",
@@ -6835,7 +6516,7 @@
       },
       "StatusDetailReason": {
         "type": "string",
-        "description": "Extensible enum:\n\n- `amount_mismatch`: the deposit differs from the order (or is outside the source's limits).\n- `late_deposit`: the deposit arrived after the order expired.\n- `source_review`: the source holds the order for a review and resolves it itself.\n- `payout_on_hold`: the source reports the swap done but holds the payout (FF.io), or could not send it yet and is handling it (Chainflip). Contact api@kotova.io with the order id.\n- `refund_address_rejected`: the source refused the refund address; the end user enters a new one at `resolve_url`.\n- `deposit_below_minimum`: the deposit was below the source's minimum deposit (Chainflip). It is neither swapped nor refunded. A new deposit of at least the minimum to the same deposit address, within 24 hours of the order's creation, is swapped on its own; deposits do not add up. Contact api@kotova.io with the order id about the earlier deposit.\n- `deposit_not_processed`: the source did not process the deposit (Chainflip); it was not swapped. Contact api@kotova.io with the order id.\n- `deposit_rejected`: the source rejected the deposit and refunds it to the refund address (Chainflip; status `refunding`, then `refunded`).\n- `output_below_minimum`: the swap's output was below the minimum the source can send on the destination network, so it was not sent (Chainflip). Contact api@kotova.io with the order id.\n- `refund_below_minimum`: the refund was below the minimum the source can send, so nothing was returned (Chainflip). Contact api@kotova.io with the order id.\n- `refund_on_hold`: the source could not send the refund yet and is handling it (Chainflip; status `refunding`).\n- `payout_returned`: the source could not deliver the payout and returns it (Chainflip; status `refunding`, then `refunded`). Contact api@kotova.io with the order id if it does not arrive.\n- `other`.",
+        "description": "Extensible enum:\n\n- `amount_mismatch`: the deposit differs from the order (or is outside the source's limits).\n- `late_deposit`: the deposit arrived after the order expired.\n- `source_review`: the source holds the order for a review and resolves it itself. A SideShift order without a refund address offers `set_refund_address` in its `actions` (and `resolve_url` is set): the address is recorded without a refund, as the shift may still complete.\n- `payout_on_hold`: the source reports the swap done but holds the payout (FF.io), or could not send it yet and is handling it (Chainflip). Contact api@kotova.io with the order id.\n- `refund_address_rejected`: the source refused the refund address, and it was removed. When the order's `actions` offer it, the end user gives a new one there or at `resolve_url`.\n- `deposit_below_minimum`: the deposit was below the source's minimum deposit (Chainflip). It is neither swapped nor refunded. A new deposit of at least the minimum to the same deposit address, within 24 hours of the order's creation, is swapped on its own; deposits do not add up. Contact api@kotova.io with the order id about the earlier deposit.\n- `deposit_not_processed`: the source did not process the deposit (Chainflip); it was not swapped. Contact api@kotova.io with the order id.\n- `deposit_rejected`: the source rejected the deposit and refunds it to the refund address (Chainflip; status `refunding`, then `refunded`).\n- `output_below_minimum`: the swap's output was below the minimum the source can send on the destination network, so it was not sent (Chainflip). Contact api@kotova.io with the order id.\n- `refund_below_minimum`: the refund was below the minimum the source can send, so nothing was returned (Chainflip). Contact api@kotova.io with the order id.\n- `refund_on_hold`: the source could not send the refund yet and is handling it (Chainflip; status `refunding`).\n- `payout_returned`: the source could not deliver the payout and returns it (Chainflip; status `refunding`, then `refunded`). Contact api@kotova.io with the order id if it does not arrive.\n- `other`.",
         "examples": [
           "amount_mismatch"
         ]
@@ -6890,7 +6571,7 @@
               "string",
               "null"
             ],
-            "description": "The order page, where the end user can choose; null when there is nothing to choose.",
+            "description": "For `action_required`: the order page, set exactly when the order's `actions` are non-empty — the page offers the end user the same ones (a choice, or a refund address); null when `actions` is empty. Always null for `refunding`.",
             "format": "uri"
           }
         }
@@ -7225,7 +6906,7 @@
           },
           "order_url": {
             "type": "string",
-            "description": "The order page for the end user; it opens after entering the recipient address, for 90 days after the order is created. Optional to show: to keep the end user in your app, show the order from GET /orders/{id} and send them to `status_detail.resolve_url` only when the order needs a decision.",
+            "description": "The order page for the end user; it opens after entering the recipient address, for 90 days after the order is created. Optional to show: to keep the end user in your app, show the order from GET /orders/{id} and send them to `status_detail.resolve_url` only when it is set (an `action_required` order with `actions`). An `expired` order has no `status_detail`; when it has `actions` (an FF.io late deposit within 24 hours of the expiry, a SideShift order without a refund address), act on them through the API or send the end user to `order_url`.",
             "format": "uri"
           },
           "estimated_duration_seconds": {
@@ -7266,7 +6947,7 @@
             "items": {
               "$ref": "#/components/schemas/OrderAction"
             },
-            "description": "What you can do for the order now, on your end user's instruction; empty when nothing (and always for archived orders)."
+            "description": "What you can do for the order now, on your end user's instruction; empty when nothing (and always for archived orders). For `action_required`, `status_detail.resolve_url` is set exactly when this is non-empty."
           },
           "provider": {
             "$ref": "#/components/schemas/Provider"

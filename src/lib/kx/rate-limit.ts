@@ -7,12 +7,17 @@ import 'server-only';
 // limits one visitor could use them up for everyone. The limits run in the
 // app itself, so they move with it to any host.
 //
-//   name           requests                          default
-//   orders         POST /api/kx/orders               10 per 600 s
-//   quote          POST /api/kx/quote                30 per 60 s
-//   validate       POST /api/kx/addresses/validate   20 per 60 s
-//   order_status   GET  /api/kx/orders/{id}          30 per 60 s
-//   all            everything under /api/kx         120 per 60 s
+//   name           requests                                 default
+//   orders         POST /api/kx/orders                      10 per 600 s
+//   quote          POST /api/kx/quote                       30 per 60 s
+//   validate       POST /api/kx/addresses/validate          20 per 60 s
+//   order_status   GET  /api/kx/orders/{id}                 30 per 60 s
+//   order_action   POST /api/kx/orders/{id}/resolve,        10 per 600 s
+//                  PUT  /api/kx/orders/{id}/refund-address
+//   all            everything under /api/kx                120 per 60 s
+//
+// An order action costs weight 10 at the API (a read costs 1), and the page
+// sends one only when the end user confirms a choice or a refund address.
 //
 // A request counts toward its own rule and `all`. Over a limit, the proxy
 // answers 429 `rate_limited` with Retry-After, before calling the API: no
@@ -44,7 +49,7 @@ import 'server-only';
 import { createHash } from 'node:crypto';
 import { warnOnce } from './server';
 
-export type LimitName = 'orders' | 'quote' | 'validate' | 'order_status' | 'all';
+export type LimitName = 'orders' | 'quote' | 'validate' | 'order_status' | 'order_action' | 'all';
 
 export interface LimitRule {
   limit: number;
@@ -56,6 +61,7 @@ export const DEFAULT_LIMITS: Readonly<Record<LimitName, LimitRule>> = {
   quote: { limit: 30, windowSeconds: 60 },
   validate: { limit: 20, windowSeconds: 60 },
   order_status: { limit: 30, windowSeconds: 60 },
+  order_action: { limit: 10, windowSeconds: 600 },
   all: { limit: 120, windowSeconds: 60 },
 };
 

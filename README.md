@@ -50,7 +50,7 @@ with `NEXT_PUBLIC_`. `.env.example` lists them with comments.
 | `KOTOVA_END_USER_IP_HEADER` | no | A header your host sets to the visitor's IP. See [End-user IP](#end-user-ip). |
 | `TRUSTED_PROXY_HOPS` | no | How many proxies in front of the app append to `X-Forwarded-For`. See [End-user IP](#end-user-ip). |
 | `KOTOVA_DEV_END_USER_IP` | no | Development only: a public IP to send as `end_user_ip` from your machine. See [End-user IP](#end-user-ip). |
-| `RATE_LIMITS` | no | Overrides the per-visitor limits, or `off`. See [Rate limits](#rate-limits). |
+| `RATE_LIMITS` | no | Overrides the per-visitor limits (`orders`, `quote`, `validate`, `order_status`, `order_action`, `all`), or `off`. See [Rate limits](#rate-limits). |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | no | A Redis for those limits, shared by every instance of the app (Vercel's `KV_REST_API_URL` / `KV_REST_API_TOKEN` work too). See [Rate limits](#rate-limits). |
 
 Outside production the header shows which API host the app calls, and configuration
@@ -72,7 +72,9 @@ visitors; the details go to the server log.
 - **Order page** (`/orders/{id}`): what to send and where (with copy buttons and a QR
   code), progress, transactions with explorer links, what to do when the order needs
   attention, and the notice of the source that executes the order. It refreshes every
-  15 seconds until the order is final.
+  15 seconds until the order is final (and for 10 minutes after an action on it). When
+  the order offers a choice (continue the swap or refund the deposit) or needs a refund
+  address, the user makes it on this page; see [Acting on an order](#acting-on-an-order).
 - **Lightning payouts**: when the user receives BTC on Lightning, the recipient field
   takes a Lightning invoice. The app reads the invoice's amount and expiry, quotes
   exactly that amount at a fixed rate, and checks before the order is created that the
@@ -106,8 +108,9 @@ API would come with a new base path; this app stays on `/x/v1` until you move it
 The browser never calls the API directly. It calls this app's route handler
 (`src/app/api/kx/[...path]/route.ts`), which forwards only the endpoints below, adds the
 key to the ones that need it, decides `end_user_ip` on the server and refuses
-cross-site POSTs (`Sec-Fetch-Site`, `Origin`, `APP_ORIGIN`), POSTs that are not
-`Content-Type: application/json`, bodies over 16 KB and a malformed `Idempotency-Key`.
+cross-site POSTs and PUTs (`Sec-Fetch-Site`, `Origin`, `APP_ORIGIN`), POSTs and PUTs
+that are not `Content-Type: application/json`, bodies over 16 KB and a malformed
+`Idempotency-Key`.
 It passes back only JSON (any other answer, such as a load balancer's HTML error page,
 becomes a 502 `upstream_invalid_response`), with `Retry-After`, `X-Request-Id`,
 `Idempotent-Replayed`, `X-Kotova-Quote-Cache`, `X-Kotova-Status-Refreshed`, the
@@ -117,24 +120,28 @@ rate-limit headers (`RateLimit`, `RateLimit-Policy`, `X-RateLimit-Limit`,
 | Where | Call | Notes |
 |---|---|---|
 | Currency pickers | `GET /currencies`, `GET /sources` | With the key, like every endpoint the proxy forwards (weight 1 per API call). Cached for 60 s on the server, revalidated with the ETag; when the API fails or rate-limits, the last good copy (up to 1 hour old) is served. `lang` is limited to `en`, `de`, `it`, `es`, `fr`, `ru` (anything else becomes `en`), so the cache stays small. A pair is offered only when an enabled source serves both sides (`send_sources` and `receive_sources`). |
-| Live offer | `POST /quote` | Debounced. `amount_type` follows the field you type in. Sends `rate_type`, `exclude_sources`, `freeze_protection` and `lang`; the server adds `end_user_ip` and, if the API refuses it (400 with `details.field: end_user_ip`), asks once more without it. Renewed when `expires_at` passes, counted on the API's clock. |
+| Live offer | `POST /quote` | Debounced. `amount_type` follows the field you type in. Sends `rate_type`, `exclude_sources`, `freeze_protection` and `lang`; the server adds `end_user_ip` and, if the API refuses it (400 with `details.field: end_user_ip`), asks once more without it. Renewed when `expires_at` passes, counted on the API's clock. After a 503 `sources_unavailable` or a 429 the form asks again with a single timer, never sooner than `Retry-After` (capped at 120 s), backing off 10, 20, 40, then 60 s while it keeps failing, never from a hidden tab, and it keeps an offer that is still valid through such errors. With `details.reason: "upstream_budget"` the sources were not asked because a quote cap for them is used up for the moment; the message names them (`details.sources`). |
 | Review order | `POST /addresses/validate` | Advisory format check of the recipient and refund addresses (and memos). |
 | Lightning invoice | `POST /addresses/validate` | Only when the user receives on Lightning: reads the pasted invoice's amount and expiry (`invoice`), debounced and cached per invoice. |
 | Create order | `POST /orders` | One `Idempotency-Key` per request body; see [Creating an order safely](#creating-an-order-safely). Fallback sources can take the API up to 90 s: the proxy waits up to 100 s, its function may run 110 s (`maxDuration`) and the browser waits 120 s. |
-| Order page | `GET /orders/{id}` | Only for orders created in this browser. Polled every 15 s while the tab is visible, until `is_final`. An order older than 90 days is archived (410 `order_archived`): the page says so and stops polling. |
+| Order page | `GET /orders/{id}` | Only for orders created in this browser. Polled every 15 s while the tab is visible, until `is_final`, and for 10 minutes after an order action even when final. An order older than 90 days is archived (410 `order_archived`): the page says so and stops polling. |
+| Order page: a choice | `POST /orders/{id}/resolve` | Only for orders created in this browser, when the order's `actions` list `resolve`. `{"resolution": "continue"}`, or `"refund"` with `refund_address` (and `refund_memo`) when the action says `refund_address: "required"`. Weight 10 at the API. The proxy waits up to 35 s, the browser 45 s. See [Acting on an order](#acting-on-an-order). |
+| Order page: a refund address | `PUT /orders/{id}/refund-address` | Only for orders created in this browser, when the order's `actions` list `set_refund_address`. `{"refund_address", "refund_memo"?}`, checked first with `POST /addresses/validate`. Weight 10, same timeouts. |
 
 ### Orders are private to the browser that created them
 
 `GET /orders/{id}` answers every order of your account, made with any of its keys,
-with its addresses and transaction hashes. The proxy holds that key, so it must not
-open any id a visitor types. When `POST /orders` creates an order, the proxy adds its
-id to an `httpOnly`, `SameSite=Strict` cookie signed with `APP_SESSION_SECRET`
-(HMAC-SHA256; the 20 newest ids, 30 days, path `/api/kx/orders`).
-`GET /api/kx/orders/{id}` answers `404 order_not_found` for any id that is not in that
-cookie, without calling the API. So an order opens in the browser that created it,
-and nowhere else; clearing cookies, another browser or a new `APP_SESSION_SECRET`
-loses access in this app (the order is not affected; `GET /orders` and your dashboard
-still list it, the API for 90 days after the order is created).
+with its addresses and transaction hashes, and the order actions act on any of them.
+The proxy holds that key, so it must not open or act on any id a visitor types. When
+`POST /orders` creates an order, the proxy adds its id to an `httpOnly`,
+`SameSite=Strict` cookie signed with `APP_SESSION_SECRET` (HMAC-SHA256; the 20 newest
+ids, 30 days, path `/api/kx/orders`). `GET /api/kx/orders/{id}`,
+`POST /api/kx/orders/{id}/resolve` and `PUT /api/kx/orders/{id}/refund-address` answer
+`404 order_not_found` for any id that is not in that cookie, without calling the API.
+So an order opens, and can be acted on, in the browser that created it and nowhere
+else; clearing cookies, another browser or a new `APP_SESSION_SECRET` loses access in
+this app (the order is not affected; `GET /orders` and your dashboard still list it,
+the API for 90 days after the order is created).
 
 The cookie is `Secure` over https, and in production (`NODE_ENV=production`, so
 `pnpm build && pnpm start`) always, except on a loopback host (`localhost`,
@@ -143,6 +150,54 @@ http, so a production build opened at `http://192.168.x.x:3020` (a phone on your
 creates orders it then cannot open ("This app shows only the orders created in this
 browser"). Test a production build over https or on localhost; `pnpm dev` works over
 plain http anywhere.
+
+### Acting on an order
+
+What the user can do for an order comes from its `actions` (in `GET /orders/{id}` and
+in the answers of the two endpoints below), never from the status or from
+`status_detail.resolve_url` alone. `src/lib/kx/order-actions.ts` reads them; action
+types and resolutions the app does not know are ignored. With no actions the page only
+says where the order stands and, from `status_detail.auto_resolution`, what happens
+next, as an outcome without a time (after a refund was chosen, the order stays
+`action_required` with no actions until the source moves on: "The deposit is refunded
+to ..."). It points to support where only a person can help.
+
+- **`resolve`**: buttons for the offered `resolutions`, **Continue at the current
+  rate** and **Refund the deposit** (`POST /orders/{id}/resolve`). With
+  `refund_address: "on_file"` the page says that the refund goes to the refund address
+  given with the order and sends none; with `"required"` it asks for one. It shows what
+  happens without a choice (`status_detail.auto_resolution` and its time, or the
+  action's `available_until`).
+- **`set_refund_address`**: a refund address field (`PUT /orders/{id}/refund-address`),
+  for example while a source reviews the order, or after an order expired without a
+  deposit in time.
+- A refund address goes back to the network the deposit came from: the field is
+  labelled with the deposit's coin and network ("Refund address (USDT on Solana)"), a
+  memo field appears only when that network takes one, and `POST /addresses/validate`
+  checks the format first.
+- Every choice is confirmed before it is sent, since a refund or a swap at the current
+  rate cannot be undone. One request at a time; the order it answers with replaces the
+  one on screen, and the page keeps reading the order for 10 minutes even when it reads
+  as final, since the status follows once the source moves on. A message about the
+  action stays only while the order keeps its status, `status_detail.reason` and what
+  it offers, so it goes when the order asks again (a refused refund address).
+- Errors (`src/lib/kx/action-errors.ts`): `action_not_available` shows what the order
+  offers now (`details.actions`) and reads it again; with `reason: in_progress`, and on
+  `rate_limited` and 503 answers, the page waits `Retry-After` before it lets the user
+  send again. `source_unavailable` says the source is busy (`details.reason`
+  `rate_limited` or `busy`) or does not take it right now (`paused`, `disabled`).
+  `invalid_address`, `memo_not_supported`, `refund_address_required` and
+  `invalid_request` on `refund_address` or `refund_memo` mark the field (in words,
+  never as a code); with `rejected_by_source` the source refused the address, it was
+  removed from the order, and the user enters another one. `refund_address_locked`,
+  `source_not_ready` and `source_error` say so and read the order again. Without an
+  answer (a timeout, a dropped connection, a 5xx) the outcome is unknown, so the page
+  reads the order before anything is sent again.
+- The hosted order page stays available as **Or use the hosted order page**.
+
+The proxy acts only on orders created in this browser (see above), and each visitor
+may send 10 order actions per 10 minutes (`order_action`, see
+[Rate limits](#rate-limits)).
 
 ### Creating an order safely
 
@@ -253,10 +308,15 @@ on `code`, never on `message`:
   `quote_already_used` without `details.order_id` repeat the request with the same key
   (see [Creating an order safely](#creating-an-order-safely)); `quote_already_used`
   never fetches a new quote, since an order from the offer may exist.
-- `rate_limited` and `order_cap_reached` count down from `Retry-After`.
+- On the order request, `rate_limited` and `order_cap_reached` count down from
+  `Retry-After`. The live offer asks again by itself (see the **Live offer** row in
+  [How it uses the API](#how-it-uses-the-api)).
 - `source_error` with `outcome_unknown` enters the outcome-unknown state: the order may
   exist at the source, so the user is told to contact support instead of creating
   another order.
+- The order actions' errors are mapped in `src/lib/kx/action-errors.ts` (see
+  [Acting on an order](#acting-on-an-order)); codes it does not list fall back to
+  `errors.ts`.
 
 ### Support contact
 
@@ -337,6 +397,7 @@ before it calls the API (`src/lib/kx/rate-limit.ts`), on any host:
 | `quote` | `POST /api/kx/quote` | 30 per 60 s |
 | `validate` | `POST /api/kx/addresses/validate` | 20 per 60 s |
 | `order_status` | `GET /api/kx/orders/{id}` | 30 per 60 s |
+| `order_action` | `POST /api/kx/orders/{id}/resolve`, `PUT /api/kx/orders/{id}/refund-address` | 10 per 600 s |
 | `all` | everything under `/api/kx` | 120 per 60 s |
 
 - A request counts toward its own rule and `all`. Windows are fixed (they start on
@@ -356,8 +417,8 @@ before it calls the API (`src/lib/kx/rate-limit.ts`), on any host:
   long-running server, approximate on a serverless host, where each instance counts
   on its own. If the Redis cannot be reached, the counts fall back to the process.
 - **`RATE_LIMITS`** overrides them: `off`, or a comma-separated list of
-  `name=limit/seconds` or `name=off`, e.g. `orders=5/600,quote=60/60`. Windows are at
-  most 3600 s.
+  `name=limit/seconds` or `name=off`, e.g. `orders=5/600,quote=60/60,order_action=5/600`.
+  Windows are at most 3600 s.
 
 ## Before you deploy
 
@@ -381,15 +442,13 @@ This is fine for local use as it is. Before you put it on the internet:
 - **https**: serve the app over https. In production the order cookie is `Secure`
   (see [Orders are private to the browser that created them](#orders-are-private-to-the-browser-that-created-them)).
 - **Origin**: if a proxy in front of the app rewrites the `Host` header, set
-  `APP_ORIGIN` to your site's origin; otherwise every POST is refused with
+  `APP_ORIGIN` to your site's origin; otherwise every POST and PUT is refused with
   `forbidden_origin`.
 - Review the Content-Security-Policy in `next.config.js`, and add your own terms and
   privacy pages.
 
 ## Not included
 
-- In-app choices for orders that need attention: the order page links to the hosted
-  order page (`status_detail.resolve_url`, `order_url`).
 - An account-wide order list and an order database: the app lists the orders created
   in this browser; the API lists all of them with `GET /orders`, for 90 days after they
   are created. A real integration stores every order in its own database (see
