@@ -49,6 +49,20 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <a href="https://kotova.io/terms/api" target="_blank" rel="noopener noreferrer">
               API Terms
             </a>
+            {/* API Terms, Section 5: end users must be able to read these before they place an order. */}
+            <a href="https://kotova.io/terms/service" target="_blank" rel="noopener noreferrer">
+              Kotova Terms of Service
+            </a>
+            <a href="https://kotova.io/terms/privacy" target="_blank" rel="noopener noreferrer">
+              Kotova Privacy Policy
+            </a>
+            {/* API Terms, Sections 5 and 7: tell users what is sent. README, "End-user IP". */}
+            <p className="site-footer-note">
+              Your order data goes to Kotova X and to the source that executes the order. So that SideShift and
+              FixedFloat can be offered, this site also sends your IP address to Kotova X, which keeps it with your
+              order and passes it on only to sources that use it themselves, currently SideShift. FixedFloat does not
+              receive it.
+            </p>
           </div>
         </footer>
       </body>

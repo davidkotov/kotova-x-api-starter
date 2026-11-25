@@ -111,7 +111,7 @@ export interface paths {
         };
         /**
          * List sources
-         * @description The sources the API routes swaps to, with their rules, refund-address policy (`refund_address`: when one is required; `refund_address_forwarding`: what an order's refund address is used for there) and the notice to show in `lang`, plus the Kotova X `provider` block and the display requirements. A source that is temporarily not used is listed with `status: unavailable`. Weak ETag: send it back as If-None-Match for a 304 (still weight 1).
+         * @description The sources the API routes swaps to, with their rules, refund-address policy (`refund_address`: when one is required; `refund_address_forwarding`: what an order's refund address is used for there), whether quotes and orders there need `end_user_ip` (`requires_end_user_ip`) and the notice to show in `lang`, plus the Kotova X `provider` block and the display requirements. A source that is temporarily not used is listed with `status: unavailable`. Weak ETag: send it back as If-None-Match for a 304 (still weight 1).
          */
         get: operations["getSources"];
         put?: never;
@@ -187,9 +187,11 @@ export interface paths {
          *
          *     A quote pins its sources and the pair; it does not lock a rate. The order's own amounts are canonical. Quotes are served from a shared cache for up to 30 s (fixed) or 60 s (variable) (`X-Kotova-Quote-Cache: hit`); quotes that ask the sources count against the fan-out allowance (429 `details.reason: fanout`).
          *
+         *     Send `end_user_ip`: the sources with `requires_end_user_ip` (GET /sources; today SideShift and FixedFloat) take part only then. Without it they are skipped — never the quote's source, never one of its `fallback_sources` — and the warning `end_user_ip_missing` names them.
+         *
          *     Without a quote: 422 `amount_below_min` / `amount_above_max` with the bounds, 503 `sources_unavailable` when sources could not be asked right now (retry after `Retry-After`: 10 s, or with `details.reason: upstream_budget` an estimate of the seconds until the first of `details.sources` takes a quote again), 422 `pair_unavailable`, or 422 `no_source_available` with the filter reasons.
          *
-         *     **Lightning.** To pay out to Lightning (`to.network: lightning`), quote the invoice's exact amount: `amount_type: to` and `rate_type: fixed` (else 400 `invalid_request`, reason `lightning_requires_amount_type_to` / `lightning_requires_fixed`). Only a source that creates for an exact receive amount serves it (today FF.io). The order's `to_address` is then the invoice.
+         *     **Lightning.** To pay out to Lightning (`to.network: lightning`), quote the invoice's exact amount: `amount_type: to` and `rate_type: fixed` (else 400 `invalid_request`, reason `lightning_requires_amount_type_to` / `lightning_requires_fixed`). Only a source that creates for an exact receive amount serves it (today FF.io, which needs `end_user_ip`: without it the answer is 422 `no_source_available` with reason `end_user_ip_required`). The order's `to_address` is then the invoice.
          */
         post: operations["createQuote"];
         delete?: never;
@@ -495,7 +497,7 @@ export interface components {
          *     - `unknown_source` {`field`, `sources`}: exclude_sources named slugs the API does not know; they were ignored.
          *     - `deprecated_alias` {`field`, `given`, `canonical`}: an old spelling was used; switch to `canonical`.
          *     - `unsupported_lang` {`field`, `supported`}: the notice is in English.
-         *     - `end_user_ip_missing` {`sources`}: these sources need `end_user_ip` and were skipped.
+         *     - `end_user_ip_missing` {`sources`}: these sources need `end_user_ip` (`requires_end_user_ip`) and were skipped, also as fallback sources; send `end_user_ip` and they take part.
          *     - `sources_temporarily_skipped` {`sources`}: these sources could not be asked right now (e.g. the source is paused, or this account used up its per-account share of that source's quotes for the current minute); a later quote may be better.
          *     - `source_fallback` {`quoted_source`, `reason`}: POST /orders — the quote's source could not take the order (`reason`: `disabled`, `paused` or `busy` — not available; `rejected`, `unavailable` or `rate_limited` — it was asked and created nothing; `min_receive_not_met` — its quoted amount was below `min_receive_amount`), so the order was placed with the next of the quote's `fallback_sources`: the order's `source` names it. The 201 and its Idempotency-Key replays only: GET /orders/{id} does not carry it (compare the order's `source.slug` with the quote's).
          *     - `refund_address_on_file` {`source`, `intake`}: POST /orders — the order's source does not take a refund address when the order is created, so `refund_address` is kept with the order (`refund.forwarded: false`): `intake` `when_needed` — it is given to the source only if the order needs a refund (FF.io); `none` — support reference only, the source handles refunds itself (CCE.CASH). The 201 and its Idempotency-Key replays only.
@@ -639,7 +641,7 @@ export interface components {
             icon: components["schemas"]["Icon"] | null;
             /** @description Usable as `from` through the API right now. */
             send: boolean;
-            /** @description Usable as `to` through the API right now. On Lightning only through a source that creates for an exact receive amount (today FF.io), with a fixed-rate quote with `amount_type: to`. */
+            /** @description Usable as `to` through the API right now. On Lightning only through a source that creates for an exact receive amount (today FF.io, which needs `end_user_ip`), with a fixed-rate quote with `amount_type: to`. */
             receive: boolean;
             /** @description Sources that accept this leg as `from` — apply your own exclusions client-side. */
             send_sources: components["schemas"]["SourceSlug"][];
@@ -726,7 +728,7 @@ export interface components {
              */
             refund_address: "required" | "fixed_rate_only" | "optional";
             refund_address_forwarding: components["schemas"]["RefundAddressForwarding"];
-            /** @description Quotes and orders at this source need `end_user_ip`; without it the source is skipped. */
+            /** @description Quotes and orders at this source through the API need `end_user_ip`; without it the source is skipped, also as a fallback source, and no order is placed there. The source does not necessarily receive the IP (SideShift does; FixedFloat does not — Kotova X keeps it with the order). */
             requires_end_user_ip: boolean;
             /** @description The source cannot freeze funds (`freeze_protection: true` in a quote keeps only these). */
             freeze_protection: boolean;
@@ -807,7 +809,7 @@ export interface components {
              */
             can_provide_refund_address?: boolean;
             /**
-             * @description The end user's public IPv4 or IPv6 address (never your server's). Private, CGNAT, loopback, documentation and other special ranges are refused (400 `not_public_unicast`). Without it, sources that need it are skipped and a `end_user_ip_missing` warning is added.
+             * @description The end user's public IPv4 or IPv6 address (never your server's). Optional, but the sources with `requires_end_user_ip` (GET /sources; today SideShift and FixedFloat) take part only when it is sent: without it they are skipped — also as fallback sources, so no order is ever placed there — and an `end_user_ip_missing` warning names them. SideShift receives the IP for its own checks; FixedFloat does not (Kotova X keeps it with the order). A payout to Lightning needs it. Private, CGNAT, loopback, documentation and other special ranges are refused (400 `not_public_unicast`).
              * @example 93.184.216.34
              */
             end_user_ip?: string;
@@ -1939,6 +1941,32 @@ export interface operations {
                      *             "text": "The exchange service is provided by Chainflip. Creating an order confirms your agreement with the Kotova Terms of Service.",
                      *             "link_text": "Kotova Terms of Service",
                      *             "link_url": "https://kotova.io/terms/service?lang=en",
+                     *             "lang": "en"
+                     *           }
+                     *         },
+                     *         {
+                     *           "slug": "ffio",
+                     *           "name": "FixedFloat",
+                     *           "kind": "centralized",
+                     *           "status": "active",
+                     *           "icon": {
+                     *             "url": "https://cdn.kotova.io/images/counterparties/cp_icon_ffio.svg",
+                     *             "fallback_url": "https://assets.kotova.io/images/counterparties/cp_icon_ffio.svg"
+                     *           },
+                     *           "terms_url": "https://ff.io/terms-of-service",
+                     *           "rate_types": [
+                     *             "fixed",
+                     *             "variable"
+                     *           ],
+                     *           "refund_address": "optional",
+                     *           "refund_address_forwarding": "when_needed",
+                     *           "requires_end_user_ip": true,
+                     *           "freeze_protection": false,
+                     *           "display_order": 5,
+                     *           "notice": {
+                     *             "text": "The exchange service is provided by FixedFloat. Creating an order confirms your agreement with the FixedFloat rules.",
+                     *             "link_text": "FixedFloat rules",
+                     *             "link_url": "https://ff.io/terms-of-service",
                      *             "lang": "en"
                      *           }
                      *         }

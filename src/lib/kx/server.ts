@@ -138,9 +138,14 @@ export function allowedOrigins(): string[] {
 // ----------------------------------------------------------------------------- end-user IP
 
 /**
- * The visitor's IP for `end_user_ip` on POST /quote, or null. Some sources
- * check where the end user is; without the IP the API skips them (quote warning
- * `end_user_ip_missing`).
+ * The visitor's IP for `end_user_ip` on POST /quote, or null. SideShift and
+ * FixedFloat need it (`requires_end_user_ip` in GET /sources): without it the
+ * API leaves them out of the quote, its fallback sources and the order (quote
+ * warning `end_user_ip_missing`), so Lightning payouts, which only FixedFloat
+ * makes, are refused too. POST /orders sends no IP: the API uses the quote's.
+ *
+ * Sending it needs a legal basis, and your users must be told (API Terms,
+ * Sections 5 and 7, https://kotova.io/terms/api; README, "End-user IP").
  *
  * Nothing is trusted by default: a header can only be believed when your host
  * sets it, so you name it.

@@ -47,7 +47,7 @@ with `NEXT_PUBLIC_`. `.env.example` lists them with comments.
 | `APP_SESSION_SECRET` | in production | Signs the cookie that lists the orders created in a browser (see [Orders are private to the browser that created them](#orders-are-private-to-the-browser-that-created-them)). At least 32 characters, for example `openssl rand -hex 32`. Without it, `pnpm dev` uses a random one until the dev server stops and logs a warning; in production the proxy answers `proxy_not_configured`. |
 | `KOTOVA_API_BASE` | no | The API base URL. Default `https://api.kotova.io/x/v1`. Must be `https://`; plain `http://` is accepted only for a loopback host (`localhost`, `*.localhost`, `127.0.0.1`, `::1`), so the key never travels in cleartext. |
 | `APP_ORIGIN` | no | The origin(s) allowed to POST to `/api/kx` (comma-separated, e.g. `https://swap.example.com`). Set it when a proxy in front of the app rewrites the `Host` header. |
-| `KOTOVA_END_USER_IP_HEADER` | no | A header your host sets to the visitor's IP. See [End-user IP](#end-user-ip). |
+| `KOTOVA_END_USER_IP_HEADER` | no | A header your host sets to the visitor's IP. Without it (or `TRUSTED_PROXY_HOPS`), SideShift and FixedFloat are left out and Lightning payouts are refused. See [End-user IP](#end-user-ip). |
 | `TRUSTED_PROXY_HOPS` | no | How many proxies in front of the app append to `X-Forwarded-For`. See [End-user IP](#end-user-ip). |
 | `KOTOVA_DEV_END_USER_IP` | no | Development only: a public IP to send as `end_user_ip` from your machine. See [End-user IP](#end-user-ip). |
 | `RATE_LIMITS` | no | Overrides the per-visitor limits (`orders`, `quote`, `validate`, `order_status`, `order_action`, `all`), or `off`. See [Rate limits](#rate-limits). |
@@ -273,6 +273,11 @@ A payout to Lightning pays an invoice of an exact amount, so the API takes it on
 one shape (see [Lightning payouts](https://docs.kotova.io/x/api/orders#lightning-payouts)
 in the docs). `src/lib/kx/lightning.ts` and `src/components/SwapForm.tsx` follow it:
 
+- Lightning payouts go through FixedFloat only, which takes part only when the quote
+  carries `end_user_ip` (see [End-user IP](#end-user-ip)). Without it the quote is
+  refused with 422 `no_source_available`, whose `details.reasons` lists `ffio` under
+  `end_user_ip_required`. The pickers still offer Lightning, since `GET /currencies`
+  cannot know the IP.
 - A receive leg with `address_format: "lightning_invoice"` is a Lightning payout. The
   recipient field becomes **Lightning invoice**, the send amount can't be typed, and the
   variable rate is switched off for that pair (the stored choice is kept for other
@@ -356,11 +361,19 @@ The UI is English only. The app asks the API for English notices (`UI_LANG` in
 
 ## End-user IP
 
-Some sources check where the end user is and need `end_user_ip` on `POST /quote`;
-without it the API skips them and the quote carries the warning
-`end_user_ip_missing`. The proxy decides the IP on the server and never takes it from
-the browser's request body. It trusts no header by default, because a visitor can send
-any `X-Forwarded-For` value, and `next start` keeps a header the client sent.
+SideShift and FixedFloat need your user's IP address in `end_user_ip` on
+`POST /quote` (`requires_end_user_ip` in `GET /sources`; see
+[Your user's IP address](https://docs.kotova.io/x/api/quotes#your-users-ip-address) in
+the docs). Without it the API leaves them out of the quote, its `fallback_sources` and
+the order, and the quote carries the warning `end_user_ip_missing`. Lightning payouts
+go through FixedFloat only, so they need it too (see
+[Lightning payouts](#lightning-payouts)). `POST /orders` sends no IP: the API uses the
+quote's.
+
+The proxy decides the IP on the server: an `end_user_ip` in the browser's request body
+is dropped. It trusts no header by default, because a visitor can send any
+`X-Forwarded-For` value, and `next start` keeps a header the client sent. On a public
+deployment set `KOTOVA_END_USER_IP_HEADER` or `TRUSTED_PROXY_HOPS`:
 
 | Setting | Use it when |
 |---|---|
@@ -369,7 +382,7 @@ any `X-Forwarded-For` value, and `next start` keeps a header the client sent.
 | `KOTOVA_END_USER_IP_HEADER=fly-client-ip` | Hosted on Fly.io. |
 | `KOTOVA_END_USER_IP_HEADER=x-real-ip` | Behind your own nginx with `proxy_set_header X-Real-IP $remote_addr;`. |
 | `TRUSTED_PROXY_HOPS=N` | Behind N proxies that each append to `X-Forwarded-For` (nginx `$proxy_add_x_forwarded_for`, a cloud load balancer). The visitor is the N-th entry from the right; entries further left are chosen by the visitor. Only when the app cannot be reached without passing those proxies. |
-| neither | No `end_user_ip` is sent. |
+| neither | No `end_user_ip` is sent: SideShift and FixedFloat are left out, Lightning payouts refused. |
 
 The header must hold one address and is tried first, then the hops; `X-Forwarded-For`
 itself is refused as `KOTOVA_END_USER_IP_HEADER`. Check your host's documentation for
@@ -377,13 +390,26 @@ which header it sets and whether a client can send it too. Only a public unicast
 address is sent, by the API's rules (`publicUnicastIp` in `src/lib/kx/server.ts`:
 private, loopback, link-local, CGNAT, documentation, benchmarking and 6to4-relay ranges,
 octets with a leading zero, and IPv6 outside `2000::/3` are refused; an IPv4-mapped or
-6to4 address is judged by its IPv4 address). If the API still refuses the value, the
-proxy asks for the quote once more without it.
+6to4 address is judged by its IPv4 address). If the API still refuses the value (a 400
+with `details.field: end_user_ip`), the proxy asks for the quote once more without it,
+so the quote comes without SideShift and FixedFloat.
 
-**Testing from your machine.** Locally there is no public visitor IP, so sources that
-need one are skipped. Set `KOTOVA_DEV_END_USER_IP` to your own public IP in
-`.env.local` to try them. It is used only when `NODE_ENV` is not `production` (so
-`pnpm dev`) and no trusted IP was found, and it must be a public address.
+**Tell your users.** The IP address is personal data. Send only the IP of the user who
+asks for the quote, never your server's or a fixed one; sending it needs a legal basis,
+and your users must be told ([API Terms](https://kotova.io/terms/api), Sections 5 and
+7). Kotova keeps it with the order and passes it on only to sources that use it
+(currently SideShift). The API Terms also require that users can read the
+[Kotova Terms of Service](https://kotova.io/terms/service) and the
+[Kotova Privacy Policy](https://kotova.io/terms/privacy) before they place an order.
+This app's footer links both and says that the site sends the visitor's IP to
+Kotova X. If you fork it, keep those links and that line (change the line if your
+deployment sends no IP), next to your own terms and privacy pages.
+
+**Testing from your machine.** Locally there is no public visitor IP, so SideShift and
+FixedFloat are left out and Lightning payouts are refused. Set `KOTOVA_DEV_END_USER_IP`
+to your own public IP in `.env.local` to try them. It is used only when `NODE_ENV` is not
+`production` (so `pnpm dev`) and no trusted IP was found, and it must be a public
+address.
 
 ## Rate limits
 
@@ -430,8 +456,15 @@ This is fine for local use as it is. Before you put it on the internet:
 - **Set `APP_SESSION_SECRET`** (32+ characters). Keep it stable: a new value makes the
   orders created before it unreadable in this app.
 - **End-user IP**: choose `KOTOVA_END_USER_IP_HEADER` or `TRUSTED_PROXY_HOPS` for your
-  host (see [End-user IP](#end-user-ip)). With neither, no IP is sent and the sources
-  that need it are skipped.
+  host (see [End-user IP](#end-user-ip)). With neither, no IP is sent: SideShift and
+  FixedFloat are left out of quotes and orders, and Lightning payouts are refused.
+  Sending the IP needs a legal basis, and your users must be told
+  ([API Terms](https://kotova.io/terms/api), Sections 5 and 7).
+- **Terms and privacy**: keep the footer's links to the
+  [Kotova Terms of Service](https://kotova.io/terms/service) and the
+  [Kotova Privacy Policy](https://kotova.io/terms/privacy), which users must be able to
+  read before they place an order (API Terms, Section 5), and its line about the IP.
+  Add your own terms and privacy pages next to them.
 - **Support contact**: set `SUPPORT_CONTACT` in `src/lib/support.ts` (see
   [Support contact](#support-contact)).
 - **Function timeout**: the proxy route exports `maxDuration = 110` (seconds), because
@@ -444,8 +477,7 @@ This is fine for local use as it is. Before you put it on the internet:
 - **Origin**: if a proxy in front of the app rewrites the `Host` header, set
   `APP_ORIGIN` to your site's origin; otherwise every POST and PUT is refused with
   `forbidden_origin`.
-- Review the Content-Security-Policy in `next.config.js`, and add your own terms and
-  privacy pages.
+- Review the Content-Security-Policy in `next.config.js`.
 
 ## Not included
 
