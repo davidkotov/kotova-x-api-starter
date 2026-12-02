@@ -24,6 +24,13 @@
 // upstream_invalid_response), with the headers the page needs: Retry-After,
 // X-Request-Id, Idempotent-Replayed, the rate-limit headers and the API's Date.
 //
+// Request bodies carry only the fields this app's pages send (each route's
+// bodyFields): any other top-level field is a 400 invalid_request before the
+// API is called. The key is yours, so without that list a visitor could use
+// what the key allows and this app never offers — above all
+// `notification_email` on POST /orders, which would have Kotova e-mail any
+// address about an order of your account.
+//
 // Every call spends your account's API budget, so each visitor is limited
 // before the API is called (src/lib/kx/rate-limit.ts; README, "Rate limits"):
 // over a limit the proxy answers 429 rate_limited with Retry-After.
@@ -43,7 +50,7 @@ import {
 } from '@/lib/kx/server';
 import { checkVisitorLimits, type LimitName } from '@/lib/kx/rate-limit';
 import { isOrderId, ORDERS_COOKIE, orderCookieWith, readOrderIds } from '@/lib/kx/order-cookie';
-import type { paths } from '@/lib/kx/api-types';
+import type { components, paths } from '@/lib/kx/api-types';
 import type { Lang, QuoteRequest } from '@/lib/kx/types';
 
 export const dynamic = 'force-dynamic';
@@ -72,21 +79,70 @@ type Route = ApiOperation & {
   /** Keep the answer in memory for this long (the catalogue only). */
   cacheMs?: number;
   timeoutMs: number;
+  /** POST / PUT: the top-level body fields passed on; anything else is a 400. None: an empty body only. */
+  bodyFields?: readonly string[];
 };
+
+type Schemas = components['schemas'];
+
+// The body fields of each forwarded POST / PUT: exactly what this app's pages
+// send (src/lib/kx/client.ts and its callers). Typed against the vendored
+// OpenAPI schemas, so a field the API drops fails the type check; the fields
+// a visitor must never choose are excluded by type as well. A fork that needs
+// another field adds it here, and only if a visitor may set it for your key.
+/** POST /quote. end_user_ip is set by this proxy from the connection, never by the browser. */
+const QUOTE_FIELDS = [
+  'from',
+  'to',
+  'amount',
+  'amount_type',
+  'rate_type',
+  'exclude_sources',
+  'freeze_protection',
+  'can_provide_refund_address',
+  'lang',
+] as const satisfies readonly Exclude<keyof Schemas['QuoteRequest'], 'end_user_ip'>[];
+/**
+ * POST /orders. Not passed on: notification_email (Kotova would e-mail any
+ * address a visitor types, under your account), partner_order_id (your own
+ * reference) and min_receive_amount (this app does not offer it).
+ */
+const ORDER_FIELDS = [
+  'quote_id',
+  'to_address',
+  'to_memo',
+  'refund_address',
+  'refund_memo',
+  'lang',
+  'retry_next_best_source',
+] as const satisfies readonly Exclude<
+  keyof Schemas['OrderRequest'],
+  'notification_email' | 'partner_order_id' | 'min_receive_amount'
+>[];
+const VALIDATE_FIELDS = ['currency', 'network', 'address', 'memo'] as const satisfies readonly (keyof Schemas['ValidateAddressRequest'])[];
+const RESOLVE_FIELDS = ['resolution', 'refund_address', 'refund_memo'] as const satisfies readonly (keyof Schemas['ResolveRequest'])[];
+const REFUND_ADDRESS_FIELDS = ['refund_address', 'refund_memo'] as const satisfies readonly (keyof Schemas['RefundAddressRequest'])[];
 
 // A path or method that is not in the OpenAPI document fails the type check.
 const ROUTES: readonly Route[] = [
   { path: '/currencies', method: 'get', keyed: true, cacheMs: 60_000, timeoutMs: 15_000 },
   { path: '/sources', method: 'get', keyed: true, lang: true, cacheMs: 60_000, timeoutMs: 15_000 },
-  { path: '/quote', method: 'post', keyed: true, timeoutMs: 25_000 },
-  { path: '/addresses/validate', method: 'post', keyed: true, timeoutMs: 15_000 },
+  { path: '/quote', method: 'post', keyed: true, timeoutMs: 25_000, bodyFields: QUOTE_FIELDS },
+  { path: '/addresses/validate', method: 'post', keyed: true, timeoutMs: 15_000, bodyFields: VALIDATE_FIELDS },
   // Creating an order may try the quote's fallback sources in a row (up to 90 s at the API).
-  { path: '/orders', method: 'post', keyed: true, timeoutMs: 100_000 },
+  { path: '/orders', method: 'post', keyed: true, timeoutMs: 100_000, bodyFields: ORDER_FIELDS },
   // A read may refresh the order from its source first.
   { path: '/orders/{id}', method: 'get', keyed: true, lang: true, timeoutMs: 20_000 },
   // The order actions ask the source (the API's own limit is 30 s).
-  { path: '/orders/{id}/resolve', method: 'post', keyed: true, lang: true, timeoutMs: 35_000 },
-  { path: '/orders/{id}/refund-address', method: 'put', keyed: true, lang: true, timeoutMs: 35_000 },
+  { path: '/orders/{id}/resolve', method: 'post', keyed: true, lang: true, timeoutMs: 35_000, bodyFields: RESOLVE_FIELDS },
+  {
+    path: '/orders/{id}/refund-address',
+    method: 'put',
+    keyed: true,
+    lang: true,
+    timeoutMs: 35_000,
+    bodyFields: REFUND_ADDRESS_FIELDS,
+  },
 ];
 
 const ORDER_ID = /^X-[A-Z0-9]{6}$/i;
@@ -410,9 +466,21 @@ async function handle(req: NextRequest, rawSegments: string[]): Promise<Response
       return proxyError(400, 'invalid_request', 'The request body must be a JSON object.', { reason: 'invalid_type' });
     }
     const obj = json as Record<string, unknown>;
+    // Only the fields this app sends (the route's bodyFields): checked before
+    // anything is added, and before the API is called.
+    const allowed: readonly string[] = route.bodyFields ?? [];
+    const unknownField = Object.keys(obj).find((name) => !allowed.includes(name));
+    if (unknownField !== undefined) {
+      // Echoed back shortened: the name comes from whoever sent the body.
+      const field = unknownField.slice(0, 64);
+      return proxyError(400, 'invalid_request', `This app does not send the field "${field}".`, {
+        field,
+        reason: 'unknown_field',
+      });
+    }
     if (route.path === '/quote') {
-      // The end user's IP is decided here, never by the browser.
-      delete obj[END_USER_IP];
+      // The end user's IP is decided here, never by the browser (the list
+      // above refuses one sent by the browser).
       const ip = endUserIp(req.headers);
       if (ip) obj[END_USER_IP] = ip;
       quoteBody = obj;
