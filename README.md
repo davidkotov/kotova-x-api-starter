@@ -501,5 +501,5 @@ those from the API at runtime and shows them as the display requirements describ
 
 ## Security
 
-See [SECURITY.md](SECURITY.md). Report vulnerabilities through the
-[Kotova bug bounty](https://docs.kotova.io/x/security/bug-bounty).
+See [SECURITY.md](SECURITY.md). Report vulnerabilities by encrypted email, using
+[Kotova's official PGP Key](https://docs.kotova.io/x/security/pgp-key).
