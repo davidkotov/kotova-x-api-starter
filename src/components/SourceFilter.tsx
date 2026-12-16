@@ -6,6 +6,9 @@ import type { SourceInfo } from '@/lib/kx/types';
 /** At most 20 slugs per quote (`exclude_sources`). */
 export const MAX_EXCLUDED = 20;
 
+/** "$4,500": a cover limit in whole USD. */
+const usd = (value: number) => `$${Math.floor(value).toLocaleString('en-US')}`;
+
 /**
  * Switch sources on or off. Switched-off sources are sent in `exclude_sources`
  * with every quote.
@@ -36,7 +39,9 @@ export default function SourceFilter({
                 <ApiIcon icon={s.icon} size={20} />
                 <span style={{ flex: 1 }}>{s.name}</span>
                 {s.status !== 'active' && <span className="tag">Unavailable</span>}
-                {s.freeze_protection && <span className="tag">No freeze</span>}
+                {s.freeze_protection && s.freeze_protection_max_usd > 0 && (
+                  <span className="tag tag-covered">Covered up to {usd(s.freeze_protection_max_usd)}</span>
+                )}
               </label>
             </li>
           );

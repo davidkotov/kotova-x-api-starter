@@ -244,9 +244,10 @@ export default function SwapForm() {
     setRateTypeState(next);
     writePref('rate_type', next);
   };
-  // Freeze protection keeps only sources that cannot freeze funds. If none of
-  // them offers a fixed rate (today the only one, Chainflip, is variable only),
-  // a fixed-rate quote can never succeed, so switching freeze protection on
+  // Freeze Protection quotes only swaps that are 100% covered by Kotova, so
+  // only sources with a cover limit right now (GET /sources
+  // `freeze_protection`) take part. If none of them offers a fixed rate, a
+  // fixed-rate quote can never succeed, so switching Freeze Protection on
   // also switches to the variable rate. Only on that click: a stored "fixed"
   // is never changed on page load.
   const toggleFreeze = (on: boolean) => {
@@ -338,7 +339,7 @@ export default function SwapForm() {
   // ------------------------------------------------------------------ the quote
   // The POST /quote body for the inputs on screen, or null while there is
   // nothing to ask for. Its JSON, quoteKey, names those inputs (pair, amount
-  // and its side, rate type, switched-off sources, freeze protection): an
+  // and its side, rate type, switched-off sources, Freeze Protection): an
   // offer is for the inputs on screen only when it was quoted for the same key.
   const typedLeg = amountSide === 'from' ? from : to;
   const requestAmount = typedLeg ? toRequestAmount(amount, maxFractionDigits(typedLeg)) : null;
@@ -522,8 +523,9 @@ export default function SwapForm() {
   // the same message with the wait the request failed with, once per failure.
   const nextRetry = quoteFailure?.retry;
   const retryIn = nextRetry ? Math.min(nextRetry.seconds, Math.max(1, Math.ceil((nextRetry.at - now) / 1000))) : undefined;
-  const quoteError: DescribedError | null = quoteFailure ? describeKxError(quoteFailure.err, nameOf, { retryInSeconds: retryIn }) : null;
-  const quoteErrorSpoken = quoteFailure && nextRetry ? describeKxError(quoteFailure.err, nameOf, { retryInSeconds: nextRetry.seconds }).message : null;
+  const quoteError: DescribedError | null = quoteFailure ? describeKxError(quoteFailure.err, nameOf, { retryInSeconds: retryIn, fromTicker: from?.ticker }) : null;
+  const quoteErrorSpoken =
+    quoteFailure && nextRetry ? describeKxError(quoteFailure.err, nameOf, { retryInSeconds: nextRetry.seconds, fromTicker: from?.ticker }).message : null;
   // The same for "Offer valid for N s" in the Offer section (a live region):
   // screen readers hear the time of day the offer ends, which stays true.
   const validUntil = quoteExpiresAt !== null ? new Date(quoteExpiresAt).toLocaleTimeString('en', { timeStyle: 'medium' }) : null;
@@ -957,10 +959,23 @@ export default function SwapForm() {
   const amountError = quoteError?.fields.includes('amount') ? quoteError : null;
   const decimalOrNull = (v: unknown): string | null => (typeof v === 'string' && v ? trimAmount(v) : null);
   const minFrom = decimalOrNull(quoteErrorRaw?.code === 'amount_below_min' ? quoteErrorRaw.details.min_from_amount : liveQuote?.limits.min_from_amount);
-  const maxFrom = decimalOrNull(quoteErrorRaw?.code === 'amount_above_max' ? quoteErrorRaw.details.max_from_amount : liveQuote?.limits.max_from_amount);
   // A fixed-rate quote failed because some source offers no fixed rate: offer
-  // the variable rate in one click (e.g. Chainflip with freeze protection).
+  // the variable rate in one click (e.g. the sources Freeze Protection covers
+  // offer only a variable rate).
   const noSourceReasons = quoteErrorRaw?.code === 'no_source_available' && Array.isArray(quoteErrorRaw.details.reasons) ? quoteErrorRaw.details.reasons : [];
+  // Freeze Protection: the amount is over the cover limit of the sources it
+  // could use. The largest amount one of them covers (send units, null when
+  // unknown) is offered as the max, like the bound of amount_above_max.
+  const coverLimit = noSourceReasons.find(
+    (r) => typeof r === 'object' && r !== null && (r as { reason?: unknown }).reason === 'freeze_protection_limit',
+  ) as { max_from_amount?: unknown } | undefined;
+  const maxFrom = decimalOrNull(
+    quoteErrorRaw?.code === 'amount_above_max'
+      ? quoteErrorRaw.details.max_from_amount
+      : coverLimit
+        ? coverLimit.max_from_amount
+        : liveQuote?.limits.max_from_amount,
+  );
   const variableRateMayHelp =
     !lightningPayout &&
     rateType === 'fixed' &&
@@ -1127,6 +1142,11 @@ export default function SwapForm() {
                 <span className="quote-source">
                   <ApiIcon icon={liveQuote.source.icon} size={28} />
                   <span className="quote-source-name">{liveQuote.source.name}</span>
+                  {liveQuote.source.freeze_protected && (
+                    <span className="tag tag-covered" title="This swap is 100% covered by Kotova.">
+                      Covered
+                    </span>
+                  )}
                 </span>
                 <KotovaXMark provider={liveQuote.provider} prefix="via" />
               </div>
@@ -1325,9 +1345,9 @@ export default function SwapForm() {
             <label className="check">
               <input type="checkbox" checked={freezeProtection} disabled={locked} onChange={(e) => toggleFreeze(e.target.checked)} />
               <span>
-                Freeze protection
+                Freeze Protection
                 <span className="hint" style={{ display: 'block' }}>
-                  Only sources that cannot freeze funds (<code>freeze_protection</code>).
+                  Only swaps 100% covered by Kotova (<code>freeze_protection</code>).
                 </span>
               </span>
             </label>

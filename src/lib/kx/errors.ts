@@ -36,6 +36,11 @@ export interface DescribeOptions {
    * instead of Retry-After, so they match the real wait.
    */
   retryInSeconds?: number;
+  /**
+   * The ticker of the currency sent, for amounts the error gives in send
+   * units without naming the currency (no_source_available max_from_amount).
+   */
+  fromTicker?: string;
 }
 
 const ADDRESS_FIELDS: readonly AddressField[] = ['to_address', 'to_memo', 'refund_address', 'refund_memo'];
@@ -59,15 +64,18 @@ const TRIED_REASON: Record<string, string> = {
   outcome_unknown: 'outcome unknown',
   refund_address_required: 'skipped, needs a refund address',
   deadline: 'skipped, out of time',
+  freeze_protection_limit: 'skipped, no longer covered by Freeze Protection',
 };
 
 const NO_SOURCE_REASON: Record<string, string> = {
   excluded_by_request: 'switched off by you',
-  freeze_protection: 'left out by freeze protection',
+  freeze_protection: 'not covered by Freeze Protection right now',
+  freeze_protection_limit: 'over the Freeze Protection cover limit',
   rate_type_unsupported: "doesn't offer this rate type",
   end_user_ip_required: "needs the end user's IP",
   refund_address_required: 'needs a refund address',
   create_budget_exhausted: 'not taking API orders right now',
+  amount_precision: "can't take this many decimal places",
 };
 
 function str(v: unknown): string {
@@ -166,6 +174,9 @@ export function describeKxError(err: unknown, nameOf: (slug: string) => string =
       if (reason === 'too_many_decimals') {
         return { ...base, fields: ['amount'], message: `Too many decimals: at most ${str(d.max_fraction_digits)} for this currency.`, next: 'none' };
       }
+      if (reason === 'too_many_significant_digits') {
+        return { ...base, fields: ['amount'], message: `Too many digits: at most ${str(d.max_significant_digits)}, leading and trailing zeros not counted.`, next: 'none' };
+      }
       if (isAddressField(field)) {
         return { ...base, fields: [field], message: `The ${FIELD_LABEL[field]} was refused (${reason || err.message}).`, next: 'none' };
       }
@@ -184,12 +195,16 @@ export function describeKxError(err: unknown, nameOf: (slug: string) => string =
     case 'pair_unavailable':
       return { ...base, message: 'No source offers this pair right now.', next: 'none' };
     case 'no_source_available': {
-      const reasons = Array.isArray(d.reasons) ? (d.reasons as { reason?: unknown; sources?: unknown }[]) : [];
+      const reasons = Array.isArray(d.reasons) ? (d.reasons as { reason?: unknown; sources?: unknown; max_from_amount?: unknown }[]) : [];
       const list = reasons
         .map((r) => {
           const label = NO_SOURCE_REASON[str(r.reason)] ?? str(r.reason);
           const names = Array.isArray(r.sources) ? r.sources.map((s) => nameOf(str(s))).join(', ') : '';
-          return names ? `${label} (${names})` : label;
+          // freeze_protection_limit: the largest amount one of these sources covers (send units, null when unknown).
+          const max = r.reason === 'freeze_protection_limit' && typeof r.max_from_amount === 'string' ? trimAmount(r.max_from_amount) : '';
+          const cover = max ? `up to ${max}${opts.fromTicker ? ` ${opts.fromTicker}` : ''}` : '';
+          const inBrackets = [names, cover].filter(Boolean).join(': ');
+          return inBrackets ? `${label} (${inBrackets})` : label;
         })
         .join('; ');
       return {
@@ -310,6 +325,10 @@ export function describeKxError(err: unknown, nameOf: (slug: string) => string =
       return { ...base, message: withTried(`${nameOf(str(d.source))} refused the order. Here is a new offer: check it, then confirm again.`), next: 'requote' };
     }
     case 'source_unavailable':
+      if (d.reason === 'freeze_protection_limit') {
+        // The offer asked for Freeze Protection and no source of it covers the order any more.
+        return { ...base, message: withTried('No source of the offer covers this order with Freeze Protection any more. Here is a new offer.'), next: 'requote' };
+      }
       return { ...base, message: withTried('No source can take the order right now. Here is a new offer.'), next: 'requote' };
     case 'sources_unavailable': {
       // Only POST /quote answers this, and the swap form asks again by itself.

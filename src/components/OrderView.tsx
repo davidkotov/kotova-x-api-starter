@@ -132,6 +132,7 @@ const FALLBACK_REASON: Record<string, string> = {
   rejected: 'refused the order',
   unavailable: 'could not create it',
   rate_limited: 'was rate limited',
+  freeze_protection_limit: 'no longer covered this amount with Freeze Protection',
 };
 
 /** "Confirmed" once the source has what it needs (or the order is final), else "2 / 6 confirmations". */

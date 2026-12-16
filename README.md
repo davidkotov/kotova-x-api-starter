@@ -80,9 +80,12 @@ visitors; the details go to the server log.
   exactly that amount at a fixed rate, and checks before the order is created that the
   invoice still matches the offer and stays valid for at least 10 more minutes. See
   [Lightning payouts](#lightning-payouts).
-- **Options**: freeze protection and switching sources off. Switching freeze protection
-  on also switches to the variable rate when no source that cannot freeze funds offers
-  a fixed rate (today Chainflip, variable only), as on app.kotova.io.
+- **Options**: Freeze Protection and switching sources off. Freeze Protection
+  (`freeze_protection: true`) quotes only swaps 100% covered by Kotova: the source list
+  shows each source's cover limit (`freeze_protection_max_usd`), a covered offer has a
+  **Covered** tag (`freeze_protected`), and an amount over the cover limits offers the
+  largest covered amount as the max. Switching it on also switches to the variable rate
+  when no covered source offers a fixed rate, as on app.kotova.io.
 
 ## API contract: pinned to /x/v1
 

@@ -369,6 +369,13 @@ img {
   color: var(--accent-hover);
 }
 
+/* Freeze Protection: the offer is covered (in the source list: up to the cover limit). */
+.tag-covered {
+  border-color: var(--success);
+  background: var(--success-soft);
+  color: var(--success);
+}
+
 .input {
   width: 100%;
   min-height: 44px;

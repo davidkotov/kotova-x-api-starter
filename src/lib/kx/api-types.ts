@@ -111,7 +111,7 @@ export interface paths {
         };
         /**
          * List sources
-         * @description The sources the API routes swaps to, with their rules, refund-address policy (`refund_address`: when one is required; `refund_address_forwarding`: what an order's refund address is used for there), whether quotes and orders there need `end_user_ip` (`requires_end_user_ip`) and the notice to show in `lang`, plus the Kotova X `provider` block and the display requirements. A source that is temporarily not used is listed with `status: unavailable`. Weak ETag: send it back as If-None-Match for a 304 (still weight 1).
+         * @description The sources the API routes swaps to, with their rules, refund-address policy (`refund_address`: when one is required; `refund_address_forwarding`: what an order's refund address is used for there), whether quotes and orders there need `end_user_ip` (`requires_end_user_ip`), its Freeze Protection cover (`freeze_protection`, `protection_fund`, `freeze_protection_max_usd`, `freeze_protection_deposit`) and the notice to show in `lang`, plus the Kotova X `provider` block and the display requirements. A source that is temporarily not used is listed with `status: unavailable`. Weak ETag: send it back as If-None-Match for a 304 (still weight 1).
          */
         get: operations["getSources"];
         put?: never;
@@ -189,7 +189,9 @@ export interface paths {
          *
          *     Send `end_user_ip`: the sources with `requires_end_user_ip` (GET /sources; today SideShift and FixedFloat) take part only then. Without it they are skipped — never the quote's source, never one of its `fallback_sources` — and the warning `end_user_ip_missing` names them.
          *
-         *     Without a quote: 422 `amount_below_min` / `amount_above_max` with the bounds, 503 `sources_unavailable` when sources could not be asked right now (retry after `Retry-After`: 10 s, or with `details.reason: upstream_budget` an estimate of the seconds until the first of `details.sources` takes a quote again), 422 `pair_unavailable`, or 422 `no_source_available` with the filter reasons.
+         *     **Freeze Protection.** Every source block says `freeze_protected`: this swap is 100% covered at that source, because its send value in USD (Kotova's price of the `from` currency) is within the source's cover limit (`freeze_protection_max_usd` in GET /sources: its security deposit plus, where `protection_fund` is true, Kotova's protection fund). With `freeze_protection: true` only covered swaps are quoted: a source without any cover right now is not asked (reason `freeze_protection`), a source whose cover limit is below this swap's send value is neither the quote's source nor a fallback (reason `freeze_protection_limit`, with `max_from_amount`), and `limits.max_from_amount` is capped at the source's cover limit. See [Freeze Protection](https://docs.kotova.io/x/security/freeze-protection).
+         *
+         *     Without a quote: 422 `amount_below_min` / `amount_above_max` with the bounds, 503 `sources_unavailable` when sources could not be asked right now (retry after `Retry-After`: 10 s, or with `details.reason: upstream_budget` an estimate of the seconds until the first of `details.sources` takes a quote again), 422 `pair_unavailable`, or 422 `no_source_available` with the filter reasons (`freeze_protection_limit` carries `max_from_amount`: the largest send amount one of those sources covers).
          *
          *     **Lightning.** To pay out to Lightning (`to.network: lightning`), quote the invoice's exact amount: `amount_type: to` and `rate_type: fixed` (else 400 `invalid_request`, reason `lightning_requires_amount_type_to` / `lightning_requires_fixed`). Only a source that creates for an exact receive amount serves it (today FF.io, which needs `end_user_ip`: without it the answer is 422 `no_source_available` with reason `end_user_ip_required`). The order's `to_address` is then the invoice.
          */
@@ -223,7 +225,9 @@ export interface paths {
          *
          *     **Next best source.** By default (`retry_next_best_source` true) the order does not fail when the quote's source cannot take it — it is unavailable, refuses the order, or cannot create it right now: the order is placed with the first of the quote's `fallback_sources` that can, in their order, and only that order is answered. Its `source` names the source that created it (show that notice from now on), its amounts are that source's, and `warnings` has `source_fallback` {`quoted_source`, `reason`} (again on an Idempotency-Key replay; GET /orders/{id} does not carry it). Because of this, show the notices of the quote's `fallback_sources` before the end user confirms, or send `retry_next_best_source: false` to use the quote's source only. An address or memo a source rejects (422 `invalid_address`, `details.field` `to_address`, `to_memo`, `refund_address` or `refund_memo` — also when the source only says so in its message: it names the field, or says the address or memo is invalid, missing or similar) and an unknown outcome are never retried at another source. The request costs 50 once, however many sources are tried.
          *
-         *     A failed create — no source took the order: 502 `source_error` with `details.retryable` (true: nothing was created — re-quote and retry; false with `reason: outcome_unknown`: the source may hold the order, so the quote and the Idempotency-Key stay used — contact api@kotova.io with the request id). 503 `source_unavailable`: no source could take an order right now (not available, or the last one asked was rate limited) — re-quote. With `retry_next_best_source`, `details.sources_tried` lists every source tried and why it did not take the order — also on a 422 `invalid_address` or a 500 from one of the quote's `fallback_sources`.
+         *     **Freeze Protection.** An order from a quote made with `freeze_protection: true` is placed only where the cover still holds its send amount: each source is checked again, and one whose cover limit no longer does is skipped (`sources_tried` reason `freeze_protection_limit`). With none left the answer is 503 `source_unavailable` with `reason: freeze_protection_limit`: re-quote. Every order says whether it was covered when it was created (`freeze_protected`).
+         *
+         *     A failed create — no source took the order: 502 `source_error` with `details.retryable` (true: nothing was created — re-quote and retry; false with `reason: outcome_unknown`: the source may hold the order, so the quote and the Idempotency-Key stay used — contact api@kotova.io with the request id). 503 `source_unavailable`: no source could take an order right now (not available, the last one asked was rate limited, or, with Freeze Protection, none still covers it) — re-quote. With `retry_next_best_source`, `details.sources_tried` lists every source tried and why it did not take the order — also on a 422 `invalid_address` or a 500 from one of the quote's `fallback_sources`.
          *
          *     **Guard and e-mails.** `min_receive_amount` refuses an order that would pay out less (422 `min_receive_not_met`; see the field). `notification_email` makes Kotova e-mail the end user about the order.
          */
@@ -265,7 +269,7 @@ export interface paths {
         put?: never;
         /**
          * Resolve an order that needs attention
-         * @description The end user's choice for an order in `action_required` (or an FF.io order shortly after it expired): `continue` the swap or `refund` the deposit — what the order page offers, through the API. Available when the order's `actions` list a `resolve` with that resolution (else 409 `action_not_available`, before the source is asked). A refund uses `refund_address`, else the address on file; once on file it is locked (a different one: 409 `refund_address_locked`). The source has the last word: 409 `source_not_ready` when it does not accept the choice yet, 422 `invalid_address` when it refuses the refund address (the address is removed; send another). Act only on your end user's instruction, and show them the options, consequences and deadlines (`available_until`) first. Weight 10; an error before the source is asked costs 1. One action per order at a time.
+         * @description The end user's choice for an order in `action_required` (or an FF.io order shortly after it expired): `continue` the swap or `refund` the deposit — what the order page offers, through the API. Available when the order's `actions` list a `resolve` with that resolution (else 409 `action_not_available`, before the source is asked). A refund uses `refund_address`, else the address on file; once on file it is locked (a different one: 409 `refund_address_locked`). The source has the last word: 409 `source_not_ready` when it does not accept the choice yet, 422 `invalid_address` when it refuses the refund address (the address is removed; send another). Act only on your end user's instruction, and show them the options, consequences and deadlines (`available_until`) first. Kotova asks the source at most once per order every 30 s (10 s after it refused a refund address), through the API and the order page together, and FF.io takes only so many order actions a minute: an action held back is a 429 `rate_limited` (`details.reason` `order_action` or `source_actions`) that sent nothing to the source and costs nothing; retry after `Retry-After`. Weight 10; an error before the source is asked costs 1. One action per order at a time.
          */
         post: operations["resolveOrder"];
         delete?: never;
@@ -284,7 +288,7 @@ export interface paths {
         get?: never;
         /**
          * Give the source a refund address
-         * @description Records a refund address with the order's source when the order's `actions` list `set_refund_address` (today SideShift: a shift held for review, or an expired one, without a refund address). A shift under review gets the address without a refund being committed, as it may still complete. Weight 10; an error before the source is asked costs 1.
+         * @description Records a refund address with the order's source when the order's `actions` list `set_refund_address` (today SideShift: a shift held for review, or an expired one, without a refund address). A shift under review gets the address without a refund being committed, as it may still complete. Kotova asks the source at most once per order every 30 s (10 s after it refused a refund address), through the API and the order page together, and FF.io takes only so many order actions a minute: an action held back is a 429 `rate_limited` (`details.reason` `order_action` or `source_actions`) that sent nothing to the source and costs nothing; retry after `Retry-After`. Weight 10; an error before the source is asked costs 1.
          */
         put: operations["setOrderRefundAddress"];
         post?: never;
@@ -305,6 +309,10 @@ export interface paths {
         /**
          * Set the end user's notification e-mail
          * @description Sets the address Kotova sends the order's e-mails to (completed, refunded, action required, refund address rejected), or stops them with `email: null`. Send it only with your end user's consent (API Terms). No source is called.
+         *
+         *     **Limits.** The order's first address is never limited: the one sent with POST /orders, or, on an order created without one, the first one set here. `null` and the stored address sent again (e.g. with a new `lang`) are never limited either. Each switch to another address after the first counts: at most 3 per order (then 429 `notification_email_limit_reached`, final for the order: do not retry; send `null`, or set the address on a new order) and at most 20 different addresses per account and UTC day (then 429 `rate_limited` with `details.reason: notification_email_recipients`; retry after 00:00 UTC). An address set after clearing one with `null` counts as a change.
+         *
+         *     Weight 10; an error costs 1, and a 429 nothing.
          */
         put: operations["setOrderNotificationEmail"];
         post?: never;
@@ -448,7 +456,7 @@ export interface components {
          * @description Stable error codes. New codes may be added at any time: fall back on the HTTP status for a code you do not know. Each code is documented at https://docs.kotova.io/x/api/errors#<code>.
          * @enum {string}
          */
-        ErrorCode: "invalid_request" | "unauthorized" | "key_revoked" | "affiliate_inactive" | "not_found" | "order_not_found" | "quote_not_found" | "method_not_allowed" | "quote_already_used" | "idempotency_conflict" | "idempotency_in_progress" | "action_not_available" | "refund_address_locked" | "source_not_ready" | "quote_expired" | "order_archived" | "payload_too_large" | "unsupported_media_type" | "unknown_currency" | "currency_unavailable" | "same_currency" | "pair_unavailable" | "no_source_available" | "amount_below_min" | "amount_above_max" | "refund_address_required" | "invalid_address" | "memo_not_supported" | "min_receive_not_met" | "invalid_lightning_invoice" | "rate_limited" | "order_cap_reached" | "internal_error" | "source_error" | "source_unavailable" | "sources_unavailable" | "service_unavailable";
+        ErrorCode: "invalid_request" | "unauthorized" | "key_revoked" | "affiliate_inactive" | "not_found" | "order_not_found" | "quote_not_found" | "method_not_allowed" | "quote_already_used" | "idempotency_conflict" | "idempotency_in_progress" | "action_not_available" | "refund_address_locked" | "source_not_ready" | "quote_expired" | "order_archived" | "payload_too_large" | "unsupported_media_type" | "unknown_currency" | "currency_unavailable" | "same_currency" | "pair_unavailable" | "no_source_available" | "amount_below_min" | "amount_above_max" | "refund_address_required" | "invalid_address" | "memo_not_supported" | "min_receive_not_met" | "invalid_lightning_invoice" | "rate_limited" | "order_cap_reached" | "notification_email_limit_reached" | "internal_error" | "source_error" | "source_unavailable" | "sources_unavailable" | "service_unavailable";
         ErrorBody: {
             code: components["schemas"]["ErrorCode"];
             /** @description For people; may change. Branch on `code`, never on the message. */
@@ -458,11 +466,12 @@ export interface components {
             /**
              * @description Machine-readable specifics, when the code has any:
              *
-             *     - `invalid_request`: `field` (dot path, e.g. `from.currency`, or a header / parameter name) and `reason` — one of `required`, `invalid_type`, `invalid_format`, `invalid_value` (with `allowed`), `unknown_field`, `unknown_parameter`, `duplicate_parameter`, `too_long`, `too_many`, `too_many_decimals` (with `max_fraction_digits`), `too_many_integer_digits`, `not_positive`, `not_public_unicast`, `from_or_to_required`, `not_allowed_with_quote_id`, `not_allowed_with_continue`, `lightning_requires_amount_type_to`, `lightning_requires_fixed`, `requires_refund_address`, `invalid_json`, `invalid_encoding`.
-             *     - `rate_limited`: `limit`, `remaining`, `reset_seconds`, and `weight` (the account budget) — or `reason`: `fanout` (quotes that ask a source live), `ip` (keyless calls per IP) or `auth_failures` (failed authentications per IP).
+             *     - `invalid_request`: `field` (dot path, e.g. `from.currency`, or a header / parameter name) and `reason` — one of `required`, `invalid_type`, `invalid_format`, `invalid_value` (with `allowed`), `unknown_field`, `unknown_parameter`, `duplicate_parameter`, `too_long`, `too_many`, `too_many_decimals` (with `max_fraction_digits`), `too_many_integer_digits`, `too_many_significant_digits` (with `max_significant_digits`), `not_positive`, `not_public_unicast`, `from_or_to_required`, `not_allowed_with_quote_id`, `not_allowed_with_continue`, `lightning_requires_amount_type_to`, `lightning_requires_fixed`, `requires_refund_address`, `invalid_json`, `invalid_encoding`.
+             *     - `rate_limited`: `limit`, `remaining`, `reset_seconds`, and `weight` (the account budget) — or `reason`: `fanout` (quotes that ask a source live), `ip` (keyless calls per IP) or `auth_failures` (failed authentications per IP); `order_action` (the order's source was asked less than 30 s ago, 10 s after it refused a refund address) or `source_actions` (the source takes no more order actions for now), with `id`, `source`, `reset_seconds` — nothing was sent to the source; `notification_email_recipients` (the account switched orders to 20 different notification e-mail addresses this UTC day; an order's first address does not count; retry after 00:00 UTC), with `field`, `limit`, `current`, `reset_seconds`.
              *     - `order_cap_reached`: `cap` (`open_unfunded` | `created_24h`), `limit`, `current`.
+             *     - `notification_email_limit_reached`: `reason` (`notification_email_changes`), `field` (`email`), `limit`, `current`, `reset_seconds`.
              *     - `unknown_currency`, `currency_unavailable`: `side` (`from` | `to`; absent on /addresses/validate), `currency`, `network`. `same_currency`: `currency`, `network`. `pair_unavailable`: `from`, `to`.
-             *     - `no_source_available`: `reasons` [{`reason`, `sources`}] with `reason` one of `excluded_by_request`, `freeze_protection`, `rate_type_unsupported`, `end_user_ip_required`, `refund_address_required`, `create_budget_exhausted` (extensible).
+             *     - `no_source_available`: `reasons` [{`reason`, `sources`}] with `reason` one of `excluded_by_request`, `freeze_protection` (Freeze Protection asked for: these sources have no cover right now), `freeze_protection_limit` (Freeze Protection asked for: these sources' cover limit is below this swap's send value; with `max_from_amount`, the largest send amount any of them covers, in from-units, rounded down — null when unknown), `rate_type_unsupported`, `end_user_ip_required`, `refund_address_required`, `create_budget_exhausted`, `amount_precision` (amount_type `from`: the sources would not have kept the request's `amount` exactly; send fewer decimal places) (extensible).
              *     - `amount_below_min`, `amount_above_max`: `min_from_amount`, `max_from_amount` (null = no maximum), `currency`, `network` — always in from-units.
              *     - `sources_unavailable`: `retry_after_seconds` (as in `Retry-After`). When quote caps were all that kept the sources out — your account's per-source cap (SideShift 6, FF.io 15 live quotes per minute), the API quota all accounts share, or the source's overall quota — usually also `reason: upstream_budget` and `sources` (their slugs): `Retry-After` is then an estimate of the seconds (1-120) until the first of them takes a quote again. A retry can still be refused when other quotes use the cap meanwhile (your account's quotes for other users, or other accounts' quotes on the shared quota); the new answer carries the remaining wait. `reason` is extensible; without it (which can still be a cap), retry after 10 s.
              *     - `quote_not_found`, `quote_expired` (+ `expires_at`), `quote_already_used` (+ `order_id`, null while unknown): `quote_id`.
@@ -473,8 +482,8 @@ export interface components {
              *     - `invalid_address`: `field` (`to_address` | `refund_address`; with `rejected_by_source` also `to_memo` | `refund_memo`), `reason` (`format` | `rejected_by_source`), and `network` or `source`. When the source did not say which field it refused, `field` is the best guess and `fields` lists every candidate (e.g. [`to_address`, `refund_address`]): check them all. `memo_not_supported`: `field`, `network`. `refund_address_required`: `field`, `network`, `source`.
              *     - `source_error`: `source`, `retryable` (true: nothing was created — re-quote and retry; false: do not retry blindly) and, when the outcome is unknown, `reason`: `outcome_unknown` (the source may hold the order) or `idempotency_outcome_unknown` (an earlier request with this Idempotency-Key had that outcome, or contacted a source and never finished; `source` is absent).
              *     - `idempotency_conflict`: `header` (`Idempotency-Key`).
-             *     - `source_unavailable`: `source`, `reason` (`disabled` | `paused` | `busy` | `rate_limited`), `requote: true`.
-             *     - POST /orders with `retry_next_best_source` (default): a `source_error` or `source_unavailable` from its create attempts — and an `invalid_address` or `internal_error` from one of the quote's `fallback_sources` — also carries `sources_tried` [{`source`, `reason`}]: every source of the quote the order was tried at, in order (the quote's source first, then its `fallback_sources`). The `idempotency_outcome_unknown` answer (a replay of a blocked Idempotency-Key) does not. `reason`: `disabled`, `paused`, `busy` (not available, not asked); `rejected`, `unavailable`, `rate_limited` (asked, nothing was created); `invalid_address` (asked: it refused the address, which is sent to no other source — the last entry); `internal` (asked: our side failed and nothing was created — the last entry); `outcome_unknown` (asked, the order may exist there — always the last entry); `refund_address_required` (skipped: no `refund_address` sent); `deadline` (skipped: the request had run too long to ask another source, or its create could not have finished in time); `min_receive_not_met` (skipped: its quoted amount is below `min_receive_amount` — or, as the last entry, the order it created fell short and was archived). The other fields describe the last source asked; when none was asked (503 `source_unavailable`), the quote's source.
+             *     - `source_unavailable`: `source`, `reason` (`disabled` | `paused` | `busy` | `rate_limited` | `freeze_protection_limit`: the quote asked for Freeze Protection and no source of it still covers the order), `requote: true`.
+             *     - POST /orders with `retry_next_best_source` (default): a `source_error` or `source_unavailable` from its create attempts — and an `invalid_address` or `internal_error` from one of the quote's `fallback_sources` — also carries `sources_tried` [{`source`, `reason`}]: every source of the quote the order was tried at, in order (the quote's source first, then its `fallback_sources`). The `idempotency_outcome_unknown` answer (a replay of a blocked Idempotency-Key) does not. `reason`: `disabled`, `paused`, `busy` (not available, not asked); `rejected`, `unavailable`, `rate_limited` (asked, nothing was created); `invalid_address` (asked: it refused the address, which is sent to no other source — the last entry); `internal` (asked: our side failed and nothing was created — the last entry); `outcome_unknown` (asked, the order may exist there — always the last entry); `refund_address_required` (skipped: no `refund_address` sent); `deadline` (skipped: the request had run too long to ask another source, or its create could not have finished in time); `min_receive_not_met` (skipped: its quoted amount is below `min_receive_amount` — or, as the last entry, the order it created fell short and was archived); `freeze_protection_limit` (skipped: the quote asked for Freeze Protection and this source's cover limit no longer holds its quoted amount). The other fields describe the last source asked; when none was asked (503 `source_unavailable`), the quote's source.
              *     - `service_unavailable`: `reason` — `disabled` (the API is not enabled), `maintenance`, `catalog_missing` or `storage_unavailable` (extensible: new reasons may be added). Retry after the seconds in `Retry-After` when it is sent.
              *     - `method_not_allowed`: `allowed`. `payload_too_large`: `max_bytes`. `internal_error`: `order_id` when an order was created but could not be read back.
              */
@@ -499,7 +508,7 @@ export interface components {
          *     - `unsupported_lang` {`field`, `supported`}: the notice is in English.
          *     - `end_user_ip_missing` {`sources`}: these sources need `end_user_ip` (`requires_end_user_ip`) and were skipped, also as fallback sources; send `end_user_ip` and they take part.
          *     - `sources_temporarily_skipped` {`sources`}: these sources could not be asked right now (e.g. the source is paused, or this account used up its per-account share of that source's quotes for the current minute); a later quote may be better.
-         *     - `source_fallback` {`quoted_source`, `reason`}: POST /orders — the quote's source could not take the order (`reason`: `disabled`, `paused` or `busy` — not available; `rejected`, `unavailable` or `rate_limited` — it was asked and created nothing; `min_receive_not_met` — its quoted amount was below `min_receive_amount`), so the order was placed with the next of the quote's `fallback_sources`: the order's `source` names it. The 201 and its Idempotency-Key replays only: GET /orders/{id} does not carry it (compare the order's `source.slug` with the quote's).
+         *     - `source_fallback` {`quoted_source`, `reason`}: POST /orders — the quote's source could not take the order (`reason`: `disabled`, `paused` or `busy` — not available; `rejected`, `unavailable` or `rate_limited` — it was asked and created nothing; `min_receive_not_met` — its quoted amount was below `min_receive_amount`; `freeze_protection_limit` — the quote asked for Freeze Protection and its cover limit no longer held the order's amount), so the order was placed with the next of the quote's `fallback_sources`: the order's `source` names it. The 201 and its Idempotency-Key replays only: GET /orders/{id} does not carry it (compare the order's `source.slug` with the quote's).
          *     - `refund_address_on_file` {`source`, `intake`}: POST /orders — the order's source does not take a refund address when the order is created, so `refund_address` is kept with the order (`refund.forwarded: false`): `intake` `when_needed` — it is given to the source only if the order needs a refund (FF.io); `none` — support reference only, the source handles refunds itself (CCE.CASH). The 201 and its Idempotency-Key replays only.
          *     - `notification_email_not_saved` {`field`}: POST /orders — the order was created, but `notification_email` could not be saved; set it with PUT /orders/{id}/notification-email.
          */
@@ -578,9 +587,11 @@ export interface components {
             terms_url: string | null;
             notice: components["schemas"]["SourceNotice"];
         };
-        /** @description A source block of a quote: the attribution block plus what an order's refund address is used for at this source. */
+        /** @description A source block of a quote: the attribution block plus what an order's refund address is used for at this source and whether this swap is covered there by Freeze Protection. */
         QuoteSource: components["schemas"]["Source"] & {
             refund_address_forwarding: components["schemas"]["RefundAddressForwarding"];
+            /** @description This swap at this source is 100% covered by Freeze Protection: its send value in USD (Kotova's price) is within the source's cover limit right now (GET /sources `freeze_protection_max_usd`). Set whether or not the request asked for `freeze_protection`; show it as the swap's cover status. */
+            freeze_protected: boolean;
         };
         /** @description The order's source: the attribution block plus the source's own references. */
         OrderSource: components["schemas"]["Source"] & {
@@ -730,11 +741,34 @@ export interface components {
             refund_address_forwarding: components["schemas"]["RefundAddressForwarding"];
             /** @description Quotes and orders at this source through the API need `end_user_ip`; without it the source is skipped, also as a fallback source, and no order is placed there. The source does not necessarily receive the IP (SideShift does; FixedFloat does not — Kotova X keeps it with the order). */
             requires_end_user_ip: boolean;
-            /** @description The source cannot freeze funds (`freeze_protection: true` in a quote keeps only these). */
+            /** @description Freeze Protection can cover swaps at this source right now (`freeze_protection_max_usd` above 0). A quote with `freeze_protection: true` asks only these sources, and keeps only those whose cover limit holds the swap's send value. */
             freeze_protection: boolean;
+            /** @description Kotova's protection fund backs this source: the fund adds to its cover limit, on top of its own security deposit. A source the fund does not back is covered by its own deposit only. */
+            protection_fund: boolean;
+            /**
+             * @description The source's Freeze Protection cover limit right now, in whole USD: its security deposit plus, when `protection_fund` is true, Kotova's protection fund, each valued at Kotova's prices less a safety margin. 0: no cover (deposit and fund figures count only while recent). A swap at this source is covered when its send value in USD is at most this.
+             * @example 4500
+             */
+            freeze_protection_max_usd: number;
+            /** @description The source's security deposit wallet, public for verification; null when it has none. */
+            freeze_protection_deposit: components["schemas"]["FreezeProtectionDeposit"] | null;
             /** @description Tie-break rank when two sources quote the same amount (lower first). */
             display_order: number;
             notice: components["schemas"]["SourceNotice"];
+        };
+        /**
+         * @description A source's security deposit wallet. Its balance, valued at Kotova's prices less a safety margin, is the source's own part of its cover limit.
+         * @example {
+         *       "currency": "BTC",
+         *       "network": "btc",
+         *       "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+         *     }
+         */
+        FreezeProtectionDeposit: {
+            currency: components["schemas"]["CurrencyId"];
+            network: components["schemas"]["NetworkId"];
+            /** @description The wallet address, public so anyone can check its balance on chain. */
+            address: string;
         };
         AttributionRequirements: {
             provider_display_required: boolean;
@@ -791,6 +825,7 @@ export interface components {
             from: components["schemas"]["LegInput"];
             /** @description What the end user receives. */
             to: components["schemas"]["LegInput"];
+            /** @description The amount on the `amount_type` side, greater than zero, as a plain decimal string ("0.05"): no exponent, no sign, at most 16 integer digits and at most min(network decimals, 12) fractional digits (400 `too_many_decimals` otherwise; trailing zeros do not count), and at most 14 significant digits (400 `too_many_significant_digits` with `max_significant_digits` otherwise; leading and trailing zeros do not count), so no source has to round it. A JSON number is accepted only when it prints as a plain decimal — send strings. */
             amount: components["schemas"]["RequestAmount"];
             /** @default from */
             amount_type?: components["schemas"]["AmountType"];
@@ -799,7 +834,7 @@ export interface components {
             /** @description Sources not to use (at most 20; case-insensitive). Unknown slugs are ignored with an `unknown_source` warning. */
             exclude_sources?: components["schemas"]["SourceSlug"][];
             /**
-             * @description Only sources that cannot freeze funds (GET /sources `freeze_protection`).
+             * @description Only swaps that are 100% covered by Freeze Protection: a source takes part only when its cover limit (GET /sources `freeze_protection_max_usd`) holds this swap's send value in USD at Kotova's price (for `amount_type: to`, the source's own quoted send amount). Sources without cover are not asked; none covered: 422 `no_source_available` with reason `freeze_protection` or `freeze_protection_limit` (with `max_from_amount`). Fails closed: without a USD price or cover data nothing is covered.
              * @default false
              */
             freeze_protection?: boolean;
@@ -833,7 +868,7 @@ export interface components {
             /** @description The quoted source's bounds, in from-units. */
             limits: {
                 min_from_amount: components["schemas"]["Decimal"] | null;
-                /** @description Null: no upper limit. */
+                /** @description Null: no upper limit. With `freeze_protection: true`, capped at the largest send amount the source's cover limit holds. */
                 max_from_amount: components["schemas"]["Decimal"] | null;
             };
             /** @description Typical time from deposit to payout. */
@@ -852,6 +887,7 @@ export interface components {
             /** @description The request filters as applied. */
             filters: {
                 exclude_sources: components["schemas"]["SourceSlug"][];
+                /** @description Freeze Protection was asked for: only covered sources were quoted. */
                 freeze_protection: boolean;
                 can_provide_refund_address: boolean;
                 end_user_ip_provided: boolean;
@@ -909,7 +945,7 @@ export interface components {
             min_receive_amount?: components["schemas"]["RequestAmount"] | null;
             /**
              * Format: email
-             * @description The end user's e-mail address: Kotova then sends the order's e-mails (completed, refunded, action required, refund address rejected) there, in `lang`. Only with the end user's consent (API Terms). Change or stop it later with PUT /orders/{id}/notification-email.
+             * @description The end user's e-mail address: Kotova then sends the order's e-mails (completed, refunded, action required, refund address rejected) there, in `lang`. Only with the end user's consent (API Terms). Change or stop it later with PUT /orders/{id}/notification-email. This first address is never limited; later changes to another address are (at most 3 per order, and 20 different addresses per account and UTC day). Letters a-z (any case), digits and `. _ % + -` before the @, letters a-z, digits and `-` in each domain label (an internationalized domain in punycode); anything else is a 400 `invalid_format`.
              */
             notification_email?: string | null;
         };
@@ -1032,6 +1068,8 @@ export interface components {
             partner_order_id: components["schemas"]["PartnerOrderId"] | null;
             /** @description The end user's address for Kotova's order e-mails, as you set it; null when none. */
             notification_email: string | null;
+            /** @description Whether the order was 100% covered by Freeze Protection when it was created: its send amount was within its source's cover limit then. Recorded for every order, whether or not the quote asked for `freeze_protection`; null when not recorded (orders created before it was, or when the check could not run then). */
+            freeze_protected: boolean | null;
             /** @description What you can do for the order now, on your end user's instruction; empty when nothing (and always for archived orders). For `action_required`, `status_detail.resolve_url` is set exactly when this is non-empty. */
             actions: components["schemas"]["OrderAction"][];
             provider: components["schemas"]["Provider"];
@@ -1118,7 +1156,7 @@ export interface components {
                 resets_at: components["schemas"]["Timestamp"] | null;
                 weights: {
                     create_order: number;
-                    /** @description POST /orders/{id}/resolve and PUT /orders/{id}/refund-address. */
+                    /** @description POST /orders/{id}/resolve, PUT /orders/{id}/refund-address and PUT /orders/{id}/notification-email. */
                     order_action: number;
                     default: number;
                 };
@@ -1172,7 +1210,7 @@ export interface components {
         NotificationEmailRequest: {
             /**
              * Format: email
-             * @description The end user's e-mail address for Kotova's order e-mails (completed, refunded, action required, refund address rejected); null stops them. No disposable-domain check.
+             * @description The end user's e-mail address for Kotova's order e-mails (completed, refunded, action required, refund address rejected); null stops them. No disposable-domain check. Letters a-z (any case), digits and `. _ % + -` before the @, letters a-z, digits and `-` in each domain label (an internationalized domain in punycode); anything else is a 400 `invalid_format`. The order's first address, null and the stored address again are never limited; after the first, at most 3 changes to another address per order and 20 different addresses per account and UTC day (see the operation).
              */
             email: string | null;
             /** @description The e-mails' language; absent keeps the current one (English by default). */
@@ -1376,6 +1414,23 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description The account budget is spent for this window (no `details.reason`); too many failed authentications from your IP (`details.reason: auth_failures`), as on every keyed call; or Kotova held the action back without asking the source (`rate_limited` with `details.reason`): `order_action` — the order's source was asked less than 30 s ago (10 s after it refused a refund address), through the API or the order page; `source_actions` — the source takes no more order actions for the moment (FF.io). Retry after `Retry-After` seconds; the refused call cost nothing. */
+        OrderActionRateLimited: {
+            headers: {
+                "X-Request-Id": components["headers"]["X-Request-Id"];
+                "X-Kotova-Weight": components["headers"]["X-Kotova-Weight"];
+                "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
+                RateLimit: components["headers"]["RateLimit"];
+                "X-RateLimit-Limit": components["headers"]["X-RateLimit-Limit"];
+                "X-RateLimit-Remaining": components["headers"]["X-RateLimit-Remaining"];
+                "X-RateLimit-Reset": components["headers"]["X-RateLimit-Reset"];
+                "Retry-After": components["headers"]["Retry-After"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description Unexpected server error. */
         InternalError: {
             headers: {
@@ -1451,7 +1506,7 @@ export interface components {
     headers: {
         /** @description The request's id (`req_` + 24 letters and digits). Quote it to support. */
         "X-Request-Id": string;
-        /** @description Weight units this request was charged (a refused request reports what it would have cost). */
+        /** @description Weight units this request was charged (a request refused by the account budget reports what it would have cost; a 429 `rate_limited` with `details.reason`, or `notification_email_limit_reached`, costs nothing and reports 0). */
         "X-Kotova-Weight": number;
         /** @description The account budget: `"units";q=<limit>;w=60`. */
         "RateLimit-Policy": string;
@@ -1911,6 +1966,9 @@ export interface operations {
                      *           "refund_address_forwarding": "at_creation",
                      *           "requires_end_user_ip": true,
                      *           "freeze_protection": false,
+                     *           "protection_fund": false,
+                     *           "freeze_protection_max_usd": 0,
+                     *           "freeze_protection_deposit": null,
                      *           "display_order": 1,
                      *           "notice": {
                      *             "text": "The exchange service is provided by SideShift. Creating an order confirms your agreement with the SideShift rules.",
@@ -1936,6 +1994,9 @@ export interface operations {
                      *           "refund_address_forwarding": "at_creation",
                      *           "requires_end_user_ip": false,
                      *           "freeze_protection": true,
+                     *           "protection_fund": true,
+                     *           "freeze_protection_max_usd": 4500,
+                     *           "freeze_protection_deposit": null,
                      *           "display_order": 2,
                      *           "notice": {
                      *             "text": "The exchange service is provided by Chainflip. Creating an order confirms your agreement with the Kotova Terms of Service.",
@@ -1962,6 +2023,9 @@ export interface operations {
                      *           "refund_address_forwarding": "when_needed",
                      *           "requires_end_user_ip": true,
                      *           "freeze_protection": false,
+                     *           "protection_fund": false,
+                     *           "freeze_protection_max_usd": 0,
+                     *           "freeze_protection_deposit": null,
                      *           "display_order": 5,
                      *           "notice": {
                      *             "text": "The exchange service is provided by FixedFloat. Creating an order confirms your agreement with the FixedFloat rules.",
@@ -2522,6 +2586,7 @@ export interface operations {
                      *       "quote_id": "q_5mJc2Vq9XkT3nR8bYw1LdP",
                      *       "partner_order_id": "shop-order-1042",
                      *       "notification_email": null,
+                     *       "freeze_protected": false,
                      *       "actions": [],
                      *       "provider": {
                      *         "name": "Kotova X",
@@ -3021,7 +3086,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            429: components["responses"]["RateLimited"];
+            429: components["responses"]["OrderActionRateLimited"];
             500: components["responses"]["InternalError"];
             /** @description The source refused the action (`source_error`, `retryable: false`, with `source_message`). */
             502: {
@@ -3195,7 +3260,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            429: components["responses"]["RateLimited"];
+            429: components["responses"]["OrderActionRateLimited"];
             500: components["responses"]["InternalError"];
             /** @description The source refused the action (`source_error`, `retryable: false`, with `source_message`). */
             502: {
@@ -3338,7 +3403,23 @@ export interface operations {
             };
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
-            429: components["responses"]["RateLimited"];
+            /** @description The account budget is spent for this window (`rate_limited`, no `details.reason`); the account switched orders to 20 different notification e-mail addresses today, an order's first address not counted (`rate_limited`, `details.reason: notification_email_recipients`: retry after `Retry-After`, at 00:00 UTC); too many failed authentications from your IP (`rate_limited`, `details.reason: auth_failures`), as on every keyed call; or the order's address was already changed 3 times (`notification_email_limit_reached`: final for the order, do not retry — its `Retry-After` runs past the order's 90 days). A 429 costs nothing. */
+            429: {
+                headers: {
+                    "X-Request-Id": components["headers"]["X-Request-Id"];
+                    "X-Kotova-Weight": components["headers"]["X-Kotova-Weight"];
+                    "RateLimit-Policy": components["headers"]["RateLimit-Policy"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "X-RateLimit-Limit": components["headers"]["X-RateLimit-Limit"];
+                    "X-RateLimit-Remaining": components["headers"]["X-RateLimit-Remaining"];
+                    "X-RateLimit-Reset": components["headers"]["X-RateLimit-Reset"];
+                    "Retry-After": components["headers"]["Retry-After"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             500: components["responses"]["InternalError"];
             503: components["responses"]["ServiceUnavailable"];
         };

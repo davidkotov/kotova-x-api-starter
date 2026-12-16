@@ -21,6 +21,9 @@
 //                            is busy, try again after Retry-After; paused or
 //                            disabled: later; no known reason: unreachable
 //   429, other 503s          wait Retry-After, then the user may try again
+//                            (rate_limited with reason order_action or
+//                            source_actions: Kotova X held the action back and
+//                            sent nothing to the source)
 //   no answer                timeouts, dropped connections, 5xx without a code: it
 //                            may have been applied, so read the order before
 //                            anything is sent again
@@ -203,7 +206,15 @@ export function describeActionError(err: unknown, ctx: ActionErrorContext): Acti
     }
     case 'rate_limited': {
       const seconds = wait(10);
-      return { ...e, message: `Too many requests right now. Try again in ${seconds} s.`, retryAfterSeconds: seconds };
+      // Held back by Kotova X, nothing sent: the order's source was asked
+      // moments ago (order_action), or it takes no more actions for now (source_actions).
+      const message =
+        d.reason === 'order_action'
+          ? `${ctx.source} was asked about this order moments ago. Try again in ${seconds} s.`
+          : d.reason === 'source_actions'
+            ? `${ctx.source} takes no more order actions for the moment. Try again in ${seconds} s.`
+            : `Too many requests right now. Try again in ${seconds} s.`;
+      return { ...e, message, retryAfterSeconds: seconds };
     }
     case 'order_archived':
       // The read answers 410 too, and the page then says so and stops.
