@@ -111,7 +111,7 @@ export interface paths {
         };
         /**
          * List sources
-         * @description The sources the API routes swaps to, with their rules, refund-address policy (`refund_address`: when one is required; `refund_address_forwarding`: what an order's refund address is used for there), whether quotes and orders there need `end_user_ip` (`requires_end_user_ip`), its Freeze Protection cover (`freeze_protection`, `protection_fund`, `freeze_protection_max_usd`, `freeze_protection_deposit`) and the notice to show in `lang`, plus the Kotova X `provider` block and the display requirements. A source that is temporarily not used is listed with `status: unavailable`. Weak ETag: send it back as If-None-Match for a 304 (still weight 1).
+         * @description The sources the API routes swaps to, with their rules, refund-address policy (`refund_address`: when one is required; `refund_address_forwarding`: what an order's refund address is used for there), whether quotes and orders there need `end_user_ip` (`requires_end_user_ip`), its Freeze Protection cover (`freeze_protection`, `protection_fund`, `freeze_protection_max_usd`, `freeze_protection_deposit`; the cover limit is what is free right now, rounded down, and can change between two requests) and the source notice in `lang`. A source that is temporarily not used is listed with `status: unavailable`. Weak ETag: send it back as If-None-Match for a 304 (still weight 1).
          */
         get: operations["getSources"];
         put?: never;
@@ -183,13 +183,13 @@ export interface paths {
         put?: never;
         /**
          * Get a quote
-         * @description The best source for a pair, amount and rate type under your filters — the same engine and ranking as app.kotova.io (`amount_type: from`: the largest `to.amount`; `to`: the smallest `from.amount`; ties by display order, then name). The answer carries a single-use `quote_id` for POST /orders: an order from it is placed at the quoted source or, unless the order sends `retry_next_best_source: false`, at the first of its `fallback_sources` that can; the end user must see their notices first.
+         * @description The best source for a pair, amount and rate type under your filters — the same engine and ranking as app.kotova.io (`amount_type: from`: the largest `to.amount`; `to`: the smallest `from.amount`; ties by display order, then name). The answer carries a single-use `quote_id` for POST /orders: an order from it is placed at the quoted source or, unless the order sends `retry_next_best_source: false`, at the first of its `fallback_sources` that can.
          *
          *     A quote pins its sources and the pair; it does not lock a rate. The order's own amounts are canonical. Quotes are served from a shared cache for up to 30 s (fixed) or 60 s (variable) (`X-Kotova-Quote-Cache: hit`); quotes that ask the sources count against the fan-out allowance (429 `details.reason: fanout`).
          *
          *     Send `end_user_ip`: the sources with `requires_end_user_ip` (GET /sources; today SideShift and FixedFloat) take part only then. Without it they are skipped — never the quote's source, never one of its `fallback_sources` — and the warning `end_user_ip_missing` names them.
          *
-         *     **Freeze Protection.** Every source block says `freeze_protected`: this swap is 100% covered at that source, because its send value in USD (Kotova's price of the `from` currency) is within the source's cover limit (`freeze_protection_max_usd` in GET /sources: its security deposit plus, where `protection_fund` is true, Kotova's protection fund). With `freeze_protection: true` only covered swaps are quoted: a source without any cover right now is not asked (reason `freeze_protection`), a source whose cover limit is below this swap's send value is neither the quote's source nor a fallback (reason `freeze_protection_limit`, with `max_from_amount`), and `limits.max_from_amount` is capped at the source's cover limit. See [Freeze Protection](https://docs.kotova.io/x/security/freeze-protection).
+         *     **Freeze Protection.** Every source block says `freeze_protected`: this swap is 100% covered at that source, because its send value in USD (Kotova's price of the `from` currency) is within the source's cover limit right now (`freeze_protection_max_usd` in GET /sources: its security deposit plus, where `protection_fund` is true, Kotova's protection fund, less what paid covered swaps have reserved). With `freeze_protection: true` only covered swaps are quoted: a source without any free cover right now is not asked (reason `freeze_protection`), a source whose cover limit is below this swap's send value is neither the quote's source nor a fallback (reason `freeze_protection_limit`, with `max_from_amount`), and `limits.max_from_amount` is capped at the source's cover limit. The cover is checked again when the order is created, against what is free then: the order's own `freeze_protected` says whether it is covered. A quote reserves nothing, and neither does an unpaid order: a covered order reserves its share of the cover once its deposit is detected. See [Freeze Protection](https://docs.kotova.io/x/security/freeze-protection).
          *
          *     Without a quote: 422 `amount_below_min` / `amount_above_max` with the bounds, 503 `sources_unavailable` when sources could not be asked right now (retry after `Retry-After`: 10 s, or with `details.reason: upstream_budget` an estimate of the seconds until the first of `details.sources` takes a quote again), 422 `pair_unavailable`, or 422 `no_source_available` with the filter reasons (`freeze_protection_limit` carries `max_from_amount`: the largest send amount one of those sources covers).
          *
@@ -223,9 +223,9 @@ export interface paths {
          *
          *     Paste the `quote_id` from POST /quote into the body (the example's id is a placeholder: it is the createQuote example's, and a real call answers 404 `quote_not_found` for it). Weight 50; a replay or an error answered before the source was contacted costs 1. Send an `Idempotency-Key` so a retry after a timeout can never create a second order. The answer can take up to 90 s when fallback sources are tried; use a client timeout of at least 100 s and the same Idempotency-Key on a retry (409 `idempotency_in_progress` while the first request is still running: repeat after `Retry-After`).
          *
-         *     **Next best source.** By default (`retry_next_best_source` true) the order does not fail when the quote's source cannot take it — it is unavailable, refuses the order, or cannot create it right now: the order is placed with the first of the quote's `fallback_sources` that can, in their order, and only that order is answered. Its `source` names the source that created it (show that notice from now on), its amounts are that source's, and `warnings` has `source_fallback` {`quoted_source`, `reason`} (again on an Idempotency-Key replay; GET /orders/{id} does not carry it). Because of this, show the notices of the quote's `fallback_sources` before the end user confirms, or send `retry_next_best_source: false` to use the quote's source only. An address or memo a source rejects (422 `invalid_address`, `details.field` `to_address`, `to_memo`, `refund_address` or `refund_memo` — also when the source only says so in its message: it names the field, or says the address or memo is invalid, missing or similar) and an unknown outcome are never retried at another source. The request costs 50 once, however many sources are tried.
+         *     **Next best source.** By default (`retry_next_best_source` true) the order does not fail when the quote's source cannot take it — it is unavailable, refuses the order, or cannot create it right now: the order is placed with the first of the quote's `fallback_sources` that can, in their order, and only that order is answered. Its `source` names the source that created it (if you show a notice, show that one from now on), its amounts are that source's, and `warnings` has `source_fallback` {`quoted_source`, `reason`} (again on an Idempotency-Key replay; GET /orders/{id} does not carry it). Send `retry_next_best_source: false` to use the quote's source only. An address or memo a source rejects (422 `invalid_address`, `details.field` `to_address`, `to_memo`, `refund_address` or `refund_memo` — also when the source only says so in its message: it names the field, or says the address or memo is invalid, missing or similar) and an unknown outcome are never retried at another source. The request costs 50 once, however many sources are tried.
          *
-         *     **Freeze Protection.** An order from a quote made with `freeze_protection: true` is placed only where the cover still holds its send amount: each source is checked again, and one whose cover limit no longer does is skipped (`sources_tried` reason `freeze_protection_limit`). With none left the answer is 503 `source_unavailable` with `reason: freeze_protection_limit`: re-quote. Every order says whether it was covered when it was created (`freeze_protected`).
+         *     **Freeze Protection.** An order from a quote made with `freeze_protection: true` is placed only where the cover still holds its send amount: each source is checked again before it is asked, against what is free then, and one whose cover limit no longer holds it is skipped (`sources_tried` reason `freeze_protection_limit`). With none left the answer is 503 `source_unavailable` with `reason: freeze_protection_limit`: re-quote. Every order says whether it was covered when it was created (`freeze_protected`): read it before you show the deposit address. A covered order, whatever its quote asked for, reserves its share of the cover once its deposit is detected, not before, and the share is free again when the order is completed or refunded; an order that is `action_required` keeps it, but not indefinitely.
          *
          *     A failed create — no source took the order: 502 `source_error` with `details.retryable` (true: nothing was created — re-quote and retry; false with `reason: outcome_unknown`: the source may hold the order, so the quote and the Idempotency-Key stay used — contact api@kotova.io with the request id). 503 `source_unavailable`: no source could take an order right now (not available, the last one asked was rate limited, or, with Freeze Protection, none still covers it) — re-quote. With `retry_next_best_source`, `details.sources_tried` lists every source tried and why it did not take the order — also on a 422 `invalid_address` or a 500 from one of the quote's `fallback_sources`.
          *
@@ -471,7 +471,7 @@ export interface components {
              *     - `order_cap_reached`: `cap` (`open_unfunded` | `created_24h`), `limit`, `current`.
              *     - `notification_email_limit_reached`: `reason` (`notification_email_changes`), `field` (`email`), `limit`, `current`, `reset_seconds`.
              *     - `unknown_currency`, `currency_unavailable`: `side` (`from` | `to`; absent on /addresses/validate), `currency`, `network`. `same_currency`: `currency`, `network`. `pair_unavailable`: `from`, `to`.
-             *     - `no_source_available`: `reasons` [{`reason`, `sources`}] with `reason` one of `excluded_by_request`, `freeze_protection` (Freeze Protection asked for: these sources have no cover right now), `freeze_protection_limit` (Freeze Protection asked for: these sources' cover limit is below this swap's send value; with `max_from_amount`, the largest send amount any of them covers, in from-units, rounded down — null when unknown), `rate_type_unsupported`, `end_user_ip_required`, `refund_address_required`, `create_budget_exhausted`, `amount_precision` (amount_type `from`: the sources would not have kept the request's `amount` exactly; send fewer decimal places) (extensible).
+             *     - `no_source_available`: `reasons` [{`reason`, `sources`}] with `reason` one of `excluded_by_request`, `freeze_protection` (Freeze Protection asked for: these sources have no free cover right now), `freeze_protection_limit` (Freeze Protection asked for: these sources' cover limit right now is below this swap's send value; with `max_from_amount`, the largest send amount any of them covers, in from-units, rounded down — null when unknown), `rate_type_unsupported`, `end_user_ip_required`, `refund_address_required`, `create_budget_exhausted`, `amount_precision` (amount_type `from`: the sources would not have kept the request's `amount` exactly; send fewer decimal places) (extensible).
              *     - `amount_below_min`, `amount_above_max`: `min_from_amount`, `max_from_amount` (null = no maximum), `currency`, `network` — always in from-units.
              *     - `sources_unavailable`: `retry_after_seconds` (as in `Retry-After`). When quote caps were all that kept the sources out — your account's per-source cap (SideShift 6, FF.io 15 live quotes per minute), the API quota all accounts share, or the source's overall quota — usually also `reason: upstream_budget` and `sources` (their slugs): `Retry-After` is then an estimate of the seconds (1-120) until the first of them takes a quote again. A retry can still be refused when other quotes use the cap meanwhile (your account's quotes for other users, or other accounts' quotes on the shared quota); the new answer carries the remaining wait. `reason` is extensible; without it (which can still be a cap), retry after 10 s.
              *     - `quote_not_found`, `quote_expired` (+ `expires_at`), `quote_already_used` (+ `order_id`, null while unknown): `quote_id`.
@@ -525,27 +525,12 @@ export interface components {
         };
         /** @description Non-fatal notes; usually empty. */
         Warnings: components["schemas"]["Warning"][];
-        /** @description Kotova X, the provider of the service. Show it wherever you offer Kotova X quotes (https://docs.kotova.io/x/api/display-requirements). The parties that execute swaps are sources, never the provider. */
-        Provider: {
-            /**
-             * @description Always "Kotova X".
-             * @example Kotova X
-             */
-            name: string;
-            icon: components["schemas"]["Icon"];
-            icon_png: components["schemas"]["Icon"];
-            /**
-             * Format: uri
-             * @description The Kotova X app, https://app.kotova.io. You may link the Kotova X name or icon to it.
-             */
-            website_url: string;
-        };
         /**
          * @description Extensible enum: `centralized`, `decentralized` or `internal`.
          * @example centralized
          */
         SourceKind: string;
-        /** @description The notice the end user must see before an order is created (https://docs.kotova.io/x/api/display-requirements). */
+        /** @description The source notice: names the source and links to the terms that apply. Showing it is optional (https://docs.kotova.io/x/api/display-requirements). */
         SourceNotice: {
             /** @description The full notice line, word for word as app.kotova.io shows it before an order is created. */
             text: string;
@@ -590,7 +575,7 @@ export interface components {
         /** @description A source block of a quote: the attribution block plus what an order's refund address is used for at this source and whether this swap is covered there by Freeze Protection. */
         QuoteSource: components["schemas"]["Source"] & {
             refund_address_forwarding: components["schemas"]["RefundAddressForwarding"];
-            /** @description This swap at this source is 100% covered by Freeze Protection: its send value in USD (Kotova's price) is within the source's cover limit right now (GET /sources `freeze_protection_max_usd`). Set whether or not the request asked for `freeze_protection`; show it as the swap's cover status. */
+            /** @description This swap at this source is 100% covered by Freeze Protection: its send value in USD (Kotova's price) is within the source's cover limit right now (GET /sources `freeze_protection_max_usd`). A quote reserves nothing: the order's own `freeze_protected` says whether the order is covered. Set whether or not the request asked for `freeze_protection`; show it as the swap's cover status. */
             freeze_protected: boolean;
         };
         /** @description The order's source: the attribution block plus the source's own references. */
@@ -743,10 +728,10 @@ export interface components {
             requires_end_user_ip: boolean;
             /** @description Freeze Protection can cover swaps at this source right now (`freeze_protection_max_usd` above 0). A quote with `freeze_protection: true` asks only these sources, and keeps only those whose cover limit holds the swap's send value. */
             freeze_protection: boolean;
-            /** @description Kotova's protection fund backs this source: the fund adds to its cover limit, on top of its own security deposit. A source the fund does not back is covered by its own deposit only. */
+            /** @description Kotova's protection fund backs this source: the fund adds to its cover limit, on top of its own security deposit. All sources it backs share the one fund. A source the fund does not back is covered by its own deposit only. */
             protection_fund: boolean;
             /**
-             * @description The source's Freeze Protection cover limit right now, in whole USD: its security deposit plus, when `protection_fund` is true, Kotova's protection fund, each valued at Kotova's prices less a safety margin. 0: no cover (deposit and fund figures count only while recent). A swap at this source is covered when its send value in USD is at most this.
+             * @description The source's Freeze Protection cover limit, in whole USD: what is free right now of its security deposit plus, when `protection_fund` is true, of Kotova's protection fund, each valued at Kotova's prices less a safety margin, rounded down. Covered swaps reserve their share once their deposit is detected, until they are completed or refunded, so it can change between two requests. 0: no free cover, also when the source's whole deposit is reserved while the fund still has some left (deposit and fund figures count only while recent). A swap at this source is covered when its send value in USD is at most this.
              * @example 4500
              */
             freeze_protection_max_usd: number;
@@ -757,7 +742,7 @@ export interface components {
             notice: components["schemas"]["SourceNotice"];
         };
         /**
-         * @description A source's security deposit wallet. Its balance, valued at Kotova's prices less a safety margin, is the source's own part of its cover limit.
+         * @description A source's security deposit wallet. Its balance, valued at Kotova's prices less a safety margin, is the source's own part of its cover limit, before what paid covered swaps have reserved of it.
          * @example {
          *       "currency": "BTC",
          *       "network": "btc",
@@ -770,15 +755,7 @@ export interface components {
             /** @description The wallet address, public so anyone can check its balance on chain. */
             address: string;
         };
-        AttributionRequirements: {
-            provider_display_required: boolean;
-            source_notice_required_before_order: boolean;
-            /** Format: uri */
-            docs_url: string;
-        };
         SourceList: {
-            provider: components["schemas"]["Provider"];
-            attribution: components["schemas"]["AttributionRequirements"];
             data: components["schemas"]["SourceInfo"][];
             warnings: components["schemas"]["Warnings"];
         } & components["schemas"]["CatalogMeta"];
@@ -834,7 +811,7 @@ export interface components {
             /** @description Sources not to use (at most 20; case-insensitive). Unknown slugs are ignored with an `unknown_source` warning. */
             exclude_sources?: components["schemas"]["SourceSlug"][];
             /**
-             * @description Only swaps that are 100% covered by Freeze Protection: a source takes part only when its cover limit (GET /sources `freeze_protection_max_usd`) holds this swap's send value in USD at Kotova's price (for `amount_type: to`, the source's own quoted send amount). Sources without cover are not asked; none covered: 422 `no_source_available` with reason `freeze_protection` or `freeze_protection_limit` (with `max_from_amount`). Fails closed: without a USD price or cover data nothing is covered.
+             * @description Only swaps that are 100% covered by Freeze Protection: a source takes part only when its cover limit (GET /sources `freeze_protection_max_usd`) holds this swap's send value in USD at Kotova's price (for `amount_type: to`, the source's own quoted send amount). Sources without free cover are not asked; none covered: 422 `no_source_available` with reason `freeze_protection` or `freeze_protection_limit` (with `max_from_amount`). A quote reserves nothing; a covered order reserves its share once its deposit is detected. Fails closed: without a USD price or cover data nothing is covered.
              * @default false
              */
             freeze_protection?: boolean;
@@ -868,7 +845,7 @@ export interface components {
             /** @description The quoted source's bounds, in from-units. */
             limits: {
                 min_from_amount: components["schemas"]["Decimal"] | null;
-                /** @description Null: no upper limit. With `freeze_protection: true`, capped at the largest send amount the source's cover limit holds. */
+                /** @description Null: no upper limit. With `freeze_protection: true`, capped at the largest send amount the source's cover limit holds right now. */
                 max_from_amount: components["schemas"]["Decimal"] | null;
             };
             /** @description Typical time from deposit to payout. */
@@ -892,16 +869,15 @@ export interface components {
                 can_provide_refund_address: boolean;
                 end_user_ip_provided: boolean;
             };
-            provider: components["schemas"]["Provider"];
-            /** @description The quote's source: every other top-level field describes it. The order is placed with it — or, with `retry_next_best_source` (default) when it cannot take the order, with the first of `fallback_sources` that can. Show its notice before the order. */
+            /** @description The quote's source: every other top-level field describes it. The order is placed with it — or, with `retry_next_best_source` (default) when it cannot take the order, with the first of `fallback_sources` that can. */
             source: components["schemas"]["QuoteSource"];
-            /** @description The next best sources after `source` (up to 2, best first; [] when there are none). With `retry_next_best_source` (default), POST /orders tries them in this order when `source` cannot take the order: show their notices before the order too, or send `retry_next_best_source: false`. */
+            /** @description The next best sources after `source` (up to 2, best first; [] when there are none). With `retry_next_best_source` (default), POST /orders tries them in this order when `source` cannot take the order. */
             fallback_sources: components["schemas"]["FallbackSource"][];
             warnings: components["schemas"]["Warnings"];
         };
         /** @description A source POST /orders places the order with when the quote's own source cannot take it (`retry_next_best_source`, default true), tried in the order of `fallback_sources`. Its own amounts apply then: the order shows them. */
         FallbackSource: {
-            /** @description The fallback source, with the notice to show before the order. */
+            /** @description The fallback source, with its notice. */
             source: components["schemas"]["QuoteSource"];
             /** @description What the end user sends if this source takes the order (rounded up), in the quote's from currency. */
             from: {
@@ -936,7 +912,7 @@ export interface components {
             partner_order_id?: components["schemas"]["PartnerOrderId"] | null;
             lang?: components["schemas"]["Lang"];
             /**
-             * @description `true` (default): when the quote's `source` cannot take the order — it is unavailable, refuses the order, or cannot create it right now — the order is placed with the first of the quote's `fallback_sources` that can, in order, and only that order is returned: its `source` names the source that created it, and `warnings` has `source_fallback`. A fallback source that needs a refund address is skipped when `refund_address` is not sent. An address or memo the source rejects (422 `invalid_address`, with either value of this field) or an unknown outcome (502 `source_error` `outcome_unknown`) is never retried elsewhere. Show the notices of the quote's `fallback_sources` before the end user confirms, or send `false`: only the quote's source is tried. Omit it for the default; `null` or any other non-boolean is a 400 `invalid_request` (`invalid_type`).
+             * @description `true` (default): when the quote's `source` cannot take the order — it is unavailable, refuses the order, or cannot create it right now — the order is placed with the first of the quote's `fallback_sources` that can, in order, and only that order is returned: its `source` names the source that created it, and `warnings` has `source_fallback`. A fallback source that needs a refund address is skipped when `refund_address` is not sent. An address or memo the source rejects (422 `invalid_address`, with either value of this field) or an unknown outcome (502 `source_error` `outcome_unknown`) is never retried elsewhere. `false`: only the quote's source is tried. Omit it for the default; `null` or any other non-boolean is a 400 `invalid_request` (`invalid_type`).
              * @default true
              * @example true
              */
@@ -1068,11 +1044,10 @@ export interface components {
             partner_order_id: components["schemas"]["PartnerOrderId"] | null;
             /** @description The end user's address for Kotova's order e-mails, as you set it; null when none. */
             notification_email: string | null;
-            /** @description Whether the order was 100% covered by Freeze Protection when it was created: its send amount was within its source's cover limit then. Recorded for every order, whether or not the quote asked for `freeze_protection`; null when not recorded (orders created before it was, or when the check could not run then). */
+            /** @description Whether the order was 100% covered by Freeze Protection when it was created: its send amount was within its source's cover limit then. Read it before you show the deposit address. A covered order reserves its share of the cover once its deposit is detected, not before, and the share is free again when the order is completed or refunded. Recorded for every order, whether or not the quote asked for `freeze_protection`; null when not recorded (orders created before it was, or when the check could not run then). */
             freeze_protected: boolean | null;
             /** @description What you can do for the order now, on your end user's instruction; empty when nothing (and always for archived orders). For `action_required`, `status_detail.resolve_url` is set exactly when this is non-empty. */
             actions: components["schemas"]["OrderAction"][];
-            provider: components["schemas"]["Provider"];
             source: components["schemas"]["OrderSource"];
             warnings: components["schemas"]["Warnings"];
         };
@@ -1930,23 +1905,6 @@ export interface operations {
                 content: {
                     /**
                      * @example {
-                     *       "provider": {
-                     *         "name": "Kotova X",
-                     *         "icon": {
-                     *           "url": "https://cdn.kotova.io/images/brand/kotova-x/icon.svg",
-                     *           "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon.svg"
-                     *         },
-                     *         "icon_png": {
-                     *           "url": "https://cdn.kotova.io/images/brand/kotova-x/icon-256.png",
-                     *           "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon-256.png"
-                     *         },
-                     *         "website_url": "https://app.kotova.io"
-                     *       },
-                     *       "attribution": {
-                     *         "provider_display_required": true,
-                     *         "source_notice_required_before_order": true,
-                     *         "docs_url": "https://docs.kotova.io/x/api/display-requirements"
-                     *       },
                      *       "data": [
                      *         {
                      *           "slug": "sideshift",
@@ -2588,18 +2546,6 @@ export interface operations {
                      *       "notification_email": null,
                      *       "freeze_protected": false,
                      *       "actions": [],
-                     *       "provider": {
-                     *         "name": "Kotova X",
-                     *         "icon": {
-                     *           "url": "https://cdn.kotova.io/images/brand/kotova-x/icon.svg",
-                     *           "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon.svg"
-                     *         },
-                     *         "icon_png": {
-                     *           "url": "https://cdn.kotova.io/images/brand/kotova-x/icon-256.png",
-                     *           "fallback_url": "https://assets.kotova.io/images/brand/kotova-x/icon-256.png"
-                     *         },
-                     *         "website_url": "https://app.kotova.io"
-                     *       },
                      *       "source": {
                      *         "slug": "sideshift",
                      *         "name": "SideShift",

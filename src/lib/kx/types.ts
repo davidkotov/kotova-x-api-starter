@@ -13,7 +13,6 @@ export type RateType = Schemas['RateType'];
 export type AmountType = Schemas['AmountType'];
 export type Icon = Schemas['Icon'];
 export type Warning = Schemas['Warning'];
-export type Provider = Schemas['Provider'];
 export type SourceNotice = Schemas['SourceNotice'];
 
 export type Source = Schemas['Source'];

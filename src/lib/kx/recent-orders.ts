@@ -5,8 +5,6 @@
 // days after they are created (then the API archives them: 410
 // order_archived). A real integration stores every order in its own database.
 
-import type { Provider } from './types';
-
 const KEY = 'kx_recent_orders';
 const MAX = 20;
 
@@ -19,8 +17,6 @@ export interface RecentOrder {
   to: string;
   /** The order's source (the one that executes it), never the quote's. */
   source?: string;
-  /** Kotova X, shown with the list (display requirements). */
-  provider?: Provider;
   /** The quote's source, when the order was placed with a fallback source instead. */
   quotedSource?: { slug: string; name: string; reason: string } | null;
   /** Warnings of the 201 (GET /orders/{id} does not repeat them). */

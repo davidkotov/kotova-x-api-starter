@@ -695,7 +695,7 @@ export default function OrderView({ id: rawId }: { id: string }) {
             </dd>
             <dt>Provider</dt>
             <dd>
-              <KotovaXMark provider={order.provider} />
+              <KotovaXMark />
             </dd>
             {orderUrl && (
               <>

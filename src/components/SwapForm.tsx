@@ -770,7 +770,6 @@ export default function SwapForm() {
       from: `${trimAmount(order.from.amount ?? q?.from.amount)} ${tickerOf(order.from.currency, order.from.network)}`,
       to: `${trimAmount(order.to.amount ?? q?.to.amount)} ${tickerOf(order.to.currency, order.to.network)}`,
       source: order.source.name,
-      provider: order.provider,
       quotedSource: fallback
         ? { slug: quotedSlug, name: q && quotedSlug === q.source.slug ? q.source.name : nameOf(quotedSlug), reason: String(fallback.reason ?? '') }
         : null,
@@ -1148,7 +1147,7 @@ export default function SwapForm() {
                     </span>
                   )}
                 </span>
-                <KotovaXMark provider={liveQuote.provider} prefix="via" />
+                <KotovaXMark prefix="via" />
               </div>
               <div className="facts">
                 <span className="tabular">
@@ -1398,7 +1397,7 @@ export default function SwapForm() {
                   <li>
                     Placed with {liveQuote.source.name}
                     {retryFallback && liveQuote.fallback_sources.length > 0 ? ', or with a fallback source listed in the notices above' : ''}, via{' '}
-                    <KotovaXMark provider={liveQuote.provider} />
+                    <KotovaXMark />
                   </li>
                 </ul>
               </div>

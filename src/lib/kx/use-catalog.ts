@@ -16,7 +16,7 @@ const listeners = new Set<(c: Catalog | null, e: string | null) => void>();
 async function loadCatalog(): Promise<Catalog> {
   const [currencies, sources] = await Promise.all([
     kx.currencies(),
-    // Sources add names, icons and the provider block; swaps work without them.
+    // Sources add names and icons; swaps work without them.
     kx.sources().catch(() => null),
   ]);
   return buildCatalog(currencies.data, sources?.data ?? null);

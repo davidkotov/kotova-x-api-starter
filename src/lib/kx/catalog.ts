@@ -1,8 +1,8 @@
 // The catalogue the pickers use, built from GET /currencies (currencies with
 // their networks and the sources per direction) and GET /sources (names,
-// icons, policies and the Kotova X provider block).
+// icons and policies).
 
-import type { Currency, CurrencyList, CurrencyNetwork, Icon, Provider, SourceInfo, SourceList } from './types';
+import type { Currency, CurrencyList, CurrencyNetwork, Icon, SourceInfo, SourceList } from './types';
 
 /** One currency on one network: what the user picks. */
 export interface Leg {
@@ -36,8 +36,6 @@ export interface Catalog {
   /** GET /sources rows, in display order; empty when that call failed. */
   sources: SourceInfo[];
   sourceBySlug: Map<string, SourceInfo>;
-  /** Kotova X, from GET /sources. */
-  provider: Provider | null;
 }
 
 export function legKey(currency: string, network: string): string {
@@ -75,7 +73,6 @@ export function buildCatalog(currencies: CurrencyList, sources: SourceList | nul
     byKey: new Map(legs.map((l) => [l.key, l])),
     sources: sorted,
     sourceBySlug: new Map(sorted.map((s) => [s.slug, s])),
-    provider: sources?.provider ?? null,
   };
 }
 

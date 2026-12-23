@@ -11,14 +11,13 @@ export default function RecentOrders() {
   const [orders, setOrders] = useState<RecentOrder[]>([]);
   useEffect(() => setOrders(readRecentOrders()), []);
   if (orders.length === 0) return null;
-  const provider = orders.find((o) => o.provider)?.provider ?? null;
   return (
     <section aria-labelledby="recent-title">
       <div className="spread" style={{ marginBottom: 10 }}>
         <h2 id="recent-title" className="section-title" style={{ margin: 0 }}>
           Orders from this browser
         </h2>
-        <KotovaXMark provider={provider} prefix="via" />
+        <KotovaXMark prefix="via" />
       </div>
       <ul className="recent">
         {orders.slice(0, 8).map((o) => (

@@ -246,12 +246,15 @@ connection or a 500, send the request again with the same key and the same body.
 
 | Requirement | Where this app meets it |
 |---|---|
-| **Kotova X** by name and icon wherever a quote or order is shown | `src/components/KotovaXMark.tsx`, next to the offer, in the review step, on the order page and with the list of recent orders. Name and icon come from the API's `provider` block at runtime: the icon loads from `icon.url` (cdn.kotova.io), with `icon.fallback_url` (assets.kotova.io) as the one retry. No Kotova files are bundled. Name and icon link to the Kotova X app, https://app.kotova.io (`KOTOVA_X_URL`). |
-| The quote's **source notice**, word for word, with its link, before the user confirms | `NoticeText` in `src/components/SourceNotice.tsx` renders `notice.text` with `link_text` as the link to `link_url`, in the offer, in the same view as Create order, without an extra click. |
-| The **fallback sources' notices** when the order may fall back | An expandable section directly below the quote's notice. With **Allow fallback to the next best source** switched off on the review step, the order is sent with `retry_next_best_source: false` and only the quote's notice applies. |
-| After a fallback, the **executing source** | The order page shows the order's `source` and its notice; after a `source_fallback` 201 it also names the quoted source. |
+| **Kotova X** by name and icon wherever a quote or order is shown | `src/components/KotovaXMark.tsx`, next to the offer, in the review step, on the order page and with the list of recent orders. The icon loads from cdn.kotova.io, with assets.kotova.io as the one retry. No Kotova files are bundled. Name and icon link to the Kotova X app, https://app.kotova.io (`KOTOVA_X_URL`). |
+| Optional: the quote's **source notice**, with its link, before the user confirms | `NoticeText` in `src/components/SourceNotice.tsx` renders `notice.text` with `link_text` as the link to `link_url`, in the offer, in the same view as Create order, without an extra click. |
+| Optional: the **fallback sources' notices** when the order may fall back | An expandable section directly below the quote's notice. With **Allow fallback to the next best source** switched off on the review step, the order is sent with `retry_next_best_source: false` and only the quote's notice applies. |
+| After a fallback, the **executing source** (its notice is optional) | The order page shows the order's `source` and its notice; after a `source_fallback` 201 it also names the quoted source. |
 | Source logos | Only from the API: when a source's `icon` is `null`, no logo is shown. No source logos are bundled. |
 | Expired quotes | The offer counts down to `expires_at`; buttons turn off and a new quote is fetched when it passes. |
+
+Showing the source notices is optional, and this app shows them. If you show one, do not
+change its meaning or its link.
 
 Links and images from the API (notice links, explorer and tracking links,
 `order_url`, `status_detail.resolve_url`, icons) are used only when they are
@@ -500,7 +503,7 @@ This is fine for local use as it is. Before you put it on the internet:
 
 [MIT](LICENSE). The license covers the code in this repository. It grants no rights to
 the Kotova or Kotova X names or icons, or to any source's name or logo; the app loads
-those from the API at runtime and shows them as the display requirements describe.
+the icons at runtime and shows them as the display requirements describe.
 
 ## Security
 
